@@ -8,7 +8,7 @@ Tapping the logo switches between dark and *ink* mode.
 
 <div style="display: flex; gap: 10px;">
   <img src="img/Effects.png" alt="The Effects Page" width="400">
-  <img src="img/Chooser.jpg" alt="Choosable Effects" width="400">
+  <img src="img/Chooser.png" alt="Choosable Effects" width="400">
 </div>
 
 ## The basic controls
