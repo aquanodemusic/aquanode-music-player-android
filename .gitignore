@@ -1,0 +1,27 @@
+# builds
+native/build-*/
+android/.gradle/
+android/build/
+android/app/build/
+android/.kotlin/
+*.apk
+*.aab
+
+# the native library is built by scripts/build-native-android.sh
+android/app/src/main/jniLibs/
+
+# JUCE (scripts/fetch-deps.sh)
+third_party/JUCE
+
+# local machine and signing: never committed
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+
+# editors and systems
+.idea/
+.vscode/
+*.iml
+.DS_Store
+captures/

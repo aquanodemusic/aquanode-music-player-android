@@ -1,0 +1,518 @@
+package com.aquanode.music.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aquanode.music.fx.FxCatalog
+import com.aquanode.music.fx.FxChain
+import com.aquanode.music.fx.FxModule
+import com.aquanode.music.fx.FxParam
+import com.aquanode.music.fx.GranularState
+import com.aquanode.music.fx.IntervalState
+import com.aquanode.music.fx.LaneTarget
+import com.aquanode.music.fx.NUM_SLOTS
+import com.aquanode.music.fx.ParamKind
+import com.aquanode.music.fx.ResampleState
+import com.aquanode.music.fx.SlotState
+import kotlin.math.ln
+import kotlin.math.log2
+import kotlin.math.pow
+
+@Composable
+fun EffectsScreen(
+    fx: FxChain,
+    slots: List<SlotState?>,
+    resample: ResampleState,
+    tempo: Float,
+    lanes: List<LaneTarget?>,
+    interval: IntervalState,
+    granular: GranularState,
+    scratch: com.aquanode.music.fx.ScratchState,
+    songSeconds: Double,
+    visible: Boolean,
+    bottomPadding: Int,
+) {
+    val p = LocalPalette.current
+    LazyColumn(
+        Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
+            .background(p.card),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = bottomPadding.dp + 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item { ResampleCard(resample) { fx.setResample(it) } }
+        item { IntervalCard(fx, interval, songSeconds) }
+        item { ScratchCard(scratch) { fx.setScratch(it) } }
+        item { GranularCard(granular) { fx.setGranular(it) } }
+        for (i in 0 until NUM_SLOTS) {
+            item(key = "slot$i") {
+                val s = slots[i]
+                if (s == null) EmptySlot(i) { fx.load(i, it) }
+                else SlotCard(fx, i, s, visible, slots, lanes)
+            }
+        }
+        item {
+            val tempoTypes = setOf("fx.delay", "fx.echo", "fx.dubecho", "fx.tapeecho", "fx.multibanddelay",
+                "fx.reverser", "fx.stutter", "fx.beatrepeat", "fx.wah")
+            val synced = slots.any { s -> s != null && s.module.typeId in tempoTypes }
+            if (synced) TempoCard(tempo) { fx.setTempo(it) }
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(dim: Boolean = false, content: @Composable () -> Unit) {
+    val p = LocalPalette.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(p.backgroundSolid.copy(alpha = if (p.ink) 0.55f else 0.55f))
+            .border(1.dp, p.cardLine, RoundedCornerShape(22.dp))
+            .padding(14.dp)
+            .alpha(if (dim) 0.45f else 1f)
+    ) { content() }
+}
+
+@Composable
+private fun CardTitle(text: String, modifier: Modifier = Modifier) {
+    val p = LocalPalette.current
+    Text(
+        text, color = p.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+        overflow = TextOverflow.Ellipsis, fontFamily = p.titleFamily, fontStyle = p.titleStyle, modifier = modifier,
+    )
+}
+
+// ---- Resample: the varispeed at the source ---------------------------------------------------------
+@Composable
+private fun ResampleCard(r: ResampleState, onChange: (ResampleState) -> Unit) {
+    val p = LocalPalette.current
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                CardTitle("Resample")
+                if (!Collapse.collapsed("resample"))
+                    Text("The song is read faster or slower: pitch and tempo move together (use Pitch Shifters for pitch changes only)",
+                        color = p.textDim, fontSize = 12.sp)
+            }
+            Switch(r.on, { onChange(r.copy(on = it)) }, colors = SwitchDefaults.colors(checkedTrackColor = p.accent))
+            CollapseChevron("resample")
+        }
+        if (!Collapse.collapsed("resample")) Column(Modifier.alpha(if (r.on) 1f else 0.45f)) {
+            VSpace(10)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Segmented(listOf("Free", "Semitones"), if (r.semitoneMode) 1 else 0, {
+                    onChange(r.copy(semitoneMode = it == 1, on = true))
+                })
+                Spacer(Modifier.weight(1f))
+                PillButton("Reset", { onChange(r.copy(factor = 1f, semitones = 0)) })
+            }
+            VSpace(6)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (r.semitoneMode) {
+                    Knob(
+                        "Semitones", (r.semitones + 12) / 24f,
+                        "${if (r.semitones > 0) "+" else ""}${r.semitones} st",
+                        { n -> onChange(r.copy(semitones = (n * 24f - 12f).safeRound(), on = true)) },
+                        { onChange(r.copy(semitones = 0)) }, size = 70, origin = 0.5f,
+                    )
+                    Text(
+                        "plays at ×%.3f".format(2.0.pow(r.semitones / 12.0)), color = p.textDim, fontSize = 13.sp,
+                        modifier = Modifier.padding(start = 10.dp),
+                    )
+                } else {
+                    // 0.5x .. 2x, evenly in octaves
+                    Knob(
+                        "Speed", ((log2(r.factor.toDouble()) + 1.0) / 2.0).toFloat(),
+                        "×%.3f".format(r.factor),
+                        { n -> onChange(r.copy(factor = 2.0.pow(n * 2.0 - 1.0).toFloat(), on = true)) },
+                        { onChange(r.copy(factor = 1f)) }, size = 70, origin = 0.5f,
+                    )
+                    val st = 12.0 * ln(r.factor.toDouble()) / ln(2.0)
+                    Text(
+                        "%+.2f semitones, %d %% tempo".format(st, (r.factor * 100f).safeRound()), color = p.textDim,
+                        fontSize = 13.sp, modifier = Modifier.padding(start = 10.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ---- Loop Interval: a stretch of every song that plays round and round -------------------------------
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun IntervalCard(fx: FxChain, iv: IntervalState, songSeconds: Double) {
+    val p = LocalPalette.current
+    // the handles move freely; the engine hears the new interval when they are let go
+    var range by remember(iv.start, iv.end) { mutableStateOf(iv.start..iv.end) }
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                CardTitle("Loop Interval")
+                if (!Collapse.collapsed("interval"))
+                    Text("Each song loops between the Start and End markers; outside them, it goes on as normal",
+                        color = p.textDim, fontSize = 12.sp)
+            }
+            Switch(iv.on, { fx.setInterval(iv.copy(on = it)) }, colors = SwitchDefaults.colors(checkedTrackColor = p.accent))
+            CollapseChevron("interval")
+        }
+        if (!Collapse.collapsed("interval")) Column(Modifier.alpha(if (iv.on) 1f else 0.45f)) {
+            VSpace(6)
+            androidx.compose.material3.RangeSlider(
+                value = range,
+                onValueChange = { r -> if (r.endInclusive - r.start >= 0.01f) range = r },
+                onValueChangeFinished = { fx.setInterval(iv.copy(start = range.start, end = range.endInclusive)) },
+                valueRange = 0f..1f,
+                colors = androidx.compose.material3.SliderDefaults.colors(
+                    thumbColor = p.accent, activeTrackColor = p.accent, inactiveTrackColor = OUTSIDE_GREEN.copy(alpha = 0.55f),
+                ),
+            )
+            Row {
+                Text("Start %.1f %%".format(range.start * 100f), color = p.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.weight(1f))
+                Text("End %.1f %%".format(range.endInclusive * 100f), color = p.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+            if (songSeconds > 0)
+                Text(
+                    "In this song: ${formatTime(range.start * songSeconds)} to ${formatTime(range.endInclusive * songSeconds)}",
+                    color = p.textDim, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
+                )
+        }
+    }
+}
+
+// ---- Scratch: the playhead under the finger, like a record ------------------------------------------------
+@Composable
+private fun ScratchCard(sc: com.aquanode.music.fx.ScratchState, onChange: (com.aquanode.music.fx.ScratchState) -> Unit) {
+    val p = LocalPalette.current
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                CardTitle("Scratch")
+                if (!Collapse.collapsed("scratch"))
+                    Text("Touch the playhead and the song glides after your finger at its own pitch; where it has caught up, " +
+                         "it freezes. Let go and it plays on from there. It turns the Granulator off.",
+                        color = p.textDim, fontSize = 12.sp)
+            }
+            Switch(sc.on, { onChange(sc.copy(on = it)) }, colors = SwitchDefaults.colors(checkedTrackColor = p.accent))
+            CollapseChevron("scratch")
+        }
+        if (!Collapse.collapsed("scratch")) Column(Modifier.alpha(if (sc.on) 1f else 0.45f)) {
+            VSpace(8)
+            Segmented(listOf("Coarse", "Fine"), if (sc.fine) 1 else 0, { onChange(sc.copy(fine = it == 1)) })
+            Text(
+                if (sc.fine) "Fine: the whole bar is %.1f seconds of the song, from where your finger lands.".format(sc.fineSeconds)
+                else "Coarse: the whole bar is the whole song.",
+                color = p.textDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+            )
+            if (!sc.fine) {
+                VSpace(6)
+                Knob("Inertia", sc.inertia,
+                    if (sc.inertia < 0.005f) "Off" else "%.1fx".format(com.aquanode.music.fx.inertiaTopSpeed(sc.inertia)),
+                    { onChange(sc.copy(inertia = if (it < 0.01f) 0f else it)) }, { onChange(sc.copy(inertia = 0f)) })
+            }
+            if (sc.fine) {
+                // 0.1 .. 10 s on a log travel (finer steps where the spans are short), in 0.1 s steps
+                val norm = (kotlin.math.ln(sc.fineSeconds.coerceIn(0.1f, 10f) / 0.1f) / kotlin.math.ln(100f))
+                VSpace(6)
+                Knob("Bar Span", norm, "%.1f s".format(sc.fineSeconds),
+                    { n -> onChange(sc.copy(fineSeconds = 0.1f * Math.pow(100.0, n.toDouble()).toFloat())) },
+                    { onChange(sc.copy(fineSeconds = 3f)) })
+            }
+        }
+    }
+}
+
+// ---- the Granulator at the playhead ---------------------------------------------------------------------
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GranularCard(g: GranularState, onChange: (GranularState) -> Unit) {
+    val p = LocalPalette.current
+    fun logNorm(v: Float, mn: Float, mx: Float) = (ln(v.coerceIn(mn, mx) / mn) / ln(mx / mn))
+    fun logVal(n: Float, mn: Float, mx: Float) = mn * (mx / mn).toDouble().pow(n.toDouble()).toFloat()
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                CardTitle("Granulator")
+                if (!Collapse.collapsed("granular"))
+                    Text("Grains play from where the song plays; Scan at 0 % freezes it",
+                        color = p.textDim, fontSize = 12.sp)
+            }
+            Switch(g.on, { onChange(g.copy(on = it)) }, colors = SwitchDefaults.colors(checkedTrackColor = p.accent))
+            CollapseChevron("granular")
+        }
+        if (!Collapse.collapsed("granular")) Column(Modifier.alpha(if (g.on) 1f else 0.45f)) {
+            VSpace(8)
+            FlowRow(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Knob("Grain Size", logNorm(g.sizeMs, 5f, 1000f), "${g.sizeMs.safeRound()} ms",
+                    { onChange(g.copy(sizeMs = logVal(it, 5f, 1000f))) }, { onChange(g.copy(sizeMs = 80f)) })
+                Knob("Density", logNorm(g.density, 1f, 200f), "%.1f /s".format(g.density),
+                    { onChange(g.copy(density = logVal(it, 1f, 200f))) }, { onChange(g.copy(density = 25f)) })
+                Knob("Spray", g.sprayMs / 2000f, "${g.sprayMs.safeRound()} ms",
+                    { onChange(g.copy(sprayMs = it * 2000f)) }, { onChange(g.copy(sprayMs = 60f)) })
+                Knob("Scan", g.scan / 2f, "${(g.scan * 100f).safeRound()} %",
+                    { onChange(g.copy(scan = (it * 2f).let { v -> if (kotlin.math.abs(v - 1f) < 0.03f) 1f else v })) },
+                    { onChange(g.copy(scan = 1f)) }, origin = 0.5f)
+                Knob("Pitch", (g.pitch + 24f) / 48f, "%+.1f st".format(g.pitch),
+                    { onChange(g.copy(pitch = (it * 48f - 24f).let { v -> (v * 2f).safeRound() / 2f })) },
+                    { onChange(g.copy(pitch = 0f)) }, origin = 0.5f)
+                Knob("Pitch Spread", g.pitchSpread / 12f, "±%.1f st".format(g.pitchSpread),
+                    { onChange(g.copy(pitchSpread = it * 12f)) }, { onChange(g.copy(pitchSpread = 0f)) })
+                Knob("Stereo", g.stereo, "${(g.stereo * 100f).safeRound()} %",
+                    { onChange(g.copy(stereo = it)) }, { onChange(g.copy(stereo = 0.5f)) })
+                Knob("Reverse", g.reverse, "${(g.reverse * 100f).safeRound()} %",
+                    { onChange(g.copy(reverse = it)) }, { onChange(g.copy(reverse = 0f)) })
+                Knob("Mix", g.mix, "${(g.mix * 100f).safeRound()} %",
+                    { onChange(g.copy(mix = it)) }, { onChange(g.copy(mix = 1f)) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun TempoCard(tempo: Float, onChange: (Float) -> Unit) {
+    val p = LocalPalette.current
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                CardTitle("Tempo")
+                Text("For the effects that follow a tempo (synced delays, Beat Repeat, Stutter …)", color = p.textDim, fontSize = 12.sp)
+            }
+            Knob(
+                "BPM", (tempo - 40f) / 200f, "${tempo.safeRound()}",
+                { onChange((40f + it * 200f).safeRound().toFloat()) }, { onChange(120f) },
+            )
+        }
+    }
+}
+
+// ---- the five slots ---------------------------------------------------------------------------
+@Composable
+private fun ModulePicker(slot: Int, open: Boolean, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val p = LocalPalette.current
+    DropdownMenu(open, onDismissRequest = onDismiss, modifier = Modifier.width(300.dp)) {
+        FxCatalog.groups
+            .map { (g, mods) -> g to mods.filter { it.slotOnly < 0 || it.slotOnly == slot } }
+            .filter { it.second.isNotEmpty() }
+            .forEachIndexed { gi, (group, mods) ->
+            if (gi > 0) HorizontalDivider()
+            Text(
+                group, color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                fontFamily = p.titleFamily, fontStyle = p.titleStyle,
+                modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp),
+            )
+            mods.forEach { m ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(m.name, fontSize = 15.sp)
+                            Text(m.description.substringBefore(". ").take(90), fontSize = 11.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, color = p.textDim)
+                        }
+                    },
+                    onClick = { onDismiss(); onPick(m.typeId) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptySlot(index: Int, onPick: (String) -> Unit) {
+    val p = LocalPalette.current
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .border(1.dp, p.cardLine, RoundedCornerShape(22.dp))
+                .clickable { open = true }
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SlotBadge(index)
+            Spacer(Modifier.width(12.dp))
+            Text("Add an effect", color = p.textDim, fontSize = 16.sp, fontFamily = p.titleFamily, fontStyle = p.titleStyle,
+                modifier = Modifier.weight(1f))
+            Icon(Icons.Default.Add, null, tint = p.accent)
+        }
+        ModulePicker(index, open, { open = false }, onPick)
+    }
+}
+
+@Composable
+private fun SlotBadge(index: Int) {
+    val p = LocalPalette.current
+    Box(
+        Modifier.size(28.dp).clip(CircleShape).background(p.accentSoft),
+        contentAlignment = Alignment.Center,
+    ) { Text("${index + 1}", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, slots: List<SlotState?>, lanes: List<LaneTarget?>) {
+    val p = LocalPalette.current
+    var pick by remember { mutableStateOf(false) }
+    val m = s.module
+    val isLanes = m.typeId == "util.autolanes"
+    SectionCard {
+        // header: number, name (tap to swap), bypass, move, unload
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SlotBadge(index)
+            Spacer(Modifier.width(10.dp))
+            Box(Modifier.weight(1f)) {
+                CardTitle(m.name, Modifier.clickable { pick = true })
+                ModulePicker(index, pick, { pick = false }) { fx.load(index, it) }
+            }
+            IconButton(onClick = { fx.setBypass(index, !s.bypass) }, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Default.PowerSettingsNew, if (s.bypass) "Turn on" else "Bypass",
+                    tint = if (s.bypass) p.textDim.copy(alpha = 0.5f) else p.accent)
+            }
+            val up = fx.canMove(index, index - 1)
+            val down = fx.canMove(index, index + 1)
+            IconButton(onClick = { fx.move(index, index - 1) }, enabled = up, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.ArrowUpward, "Move up", tint = p.textDim.copy(alpha = if (up) 1f else 0.3f), modifier = Modifier.size(20.dp))
+            }
+            IconButton(onClick = { fx.move(index, index + 1) }, enabled = down, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.ArrowDownward, "Move down", tint = p.textDim.copy(alpha = if (down) 1f else 0.3f), modifier = Modifier.size(20.dp))
+            }
+            CollapseChevron("slot$index")
+        }
+        if (!Collapse.collapsed("slot$index")) {
+        Column(Modifier.alpha(if (s.bypass) 0.45f else 1f)) {
+            // the module's own controls (the lanes' Shape and Step sit with each lane below)
+            val shown = m.params.filter { s.isVisible(it) && !(isLanes && (it.id.startsWith("shape") || it.id.startsWith("step"))) }
+            if (shown.isNotEmpty()) {
+                VSpace(8)
+                // the knobs together, then the menus and buttons
+                val knobs = shown.filter { it.kind == ParamKind.ROTARY || it.kind == ParamKind.HBAR }
+                val others = shown.filter { it !in knobs }
+                if (knobs.isNotEmpty())
+                    FlowRow(horizontalArrangement = Arrangement.Start, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        knobs.forEach { prm -> ParamControl(fx, index, s, prm) }
+                    }
+                if (others.isNotEmpty())
+                    FlowRow(horizontalArrangement = Arrangement.Start, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        others.forEach { prm -> ParamControl(fx, index, s, prm) }
+                    }
+            }
+            // drawn curves, note matrices, viewers
+            if (m.curve) { VSpace(10); CurveEditor(fx, index, s) }
+            if (m.matrix == "spq") { VSpace(10); SpqMatrix(fx, index, s) }
+            if (m.matrix == "sine") { VSpace(10); SineExtras(fx, index, s); VSpace(8); SineMatrix(fx, index, s) }
+            if (m.viewer != null) { VSpace(6); Viewer(index, m.viewer, visible && !s.bypass) }
+            if (isLanes) { VSpace(10); LanesEditor(fx, s, slots, lanes, visible && !s.bypass) }
+            if (m.typeId == "rec.flac") { VSpace(6); RecordPanel() }
+        }
+        VSpace(10)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (m.viewer == null && !isLanes && m.typeId != "rec.flac" && !m.typeId.startsWith("loop."))
+                PillButton(
+                    "In parallel",
+                    { fx.setParallel(index, !s.parallel) }, active = s.parallel,
+                )
+            Spacer(Modifier.weight(1f))
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(50))
+                    .border(1.dp, p.cardLine, RoundedCornerShape(50))
+                    .clickable { fx.unload(index) }
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.Close, null, tint = p.text, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Unload this module", color = p.text, fontSize = 13.sp)
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun ParamControl(fx: FxChain, slot: Int, s: SlotState, prm: FxParam) {
+    val v = s.values.getOrElse(prm.index) { prm.def }
+    if (prm.kind == ParamKind.COMBO && prm.choices == listOf("Off", "On")) {
+        // a switch: one pill, lit when on
+        PillButton(prm.label, { fx.setParam(slot, prm, if (v > 0.5f) 0f else 1f) }, active = v > 0.5f)
+        return
+    }
+    when (prm.kind) {
+        ParamKind.COMBO, ParamKind.STEPPED ->
+            ChoiceBox(prm.label, prm.choices, v.safeRound(), { fx.setParam(slot, prm, it.toFloat()) })
+        ParamKind.BUTTON -> PillButton(prm.label, { fx.press(slot, prm) })
+        else -> Knob(
+            prm.label, prm.toNorm(v), prm.format(v),
+            { fx.setParam(slot, prm, prm.fromNorm(it)) },
+            { fx.setParam(slot, prm, prm.def) },
+            origin = if (prm.min < 0f && prm.max > 0f) prm.toNorm(0f) else null,
+        )
+    }
+}
+
+/** The Sine Filterbank Retuner's controls that live on its card in Aquanode Modular */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SineExtras(fx: FxChain, slot: Int, s: SlotState) {
+    val m: FxModule = s.module
+    val notes = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        m.param("root")?.let { root ->
+            ChoiceBox("Root", notes, s.value("root").safeRound(), { fx.setParam(slot, root, it.toFloat()) })
+        }
+        ChoiceBox("Stamp a scale", m.scales, -1, { fx.stampSineScale(slot, it) })
+        listOf("muteLow" to "Mute Low", "muteHigh" to "Mute High", "freeze" to "Freeze").forEach { (id, label) ->
+            m.param(id)?.let { prm ->
+                val on = s.value(id) > 0.5f
+                PillButton(label, { fx.setParam(slot, prm, if (on) 0f else 1f) }, active = on)
+            }
+        }
+    }
+}
