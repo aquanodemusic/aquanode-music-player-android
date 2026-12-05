@@ -6,6 +6,11 @@ Aquanode Music never connects to any online service, it is strictly local. It al
 
 Tapping the logo switches between dark and *ink* mode.
 
+<div style="display: flex; gap: 10px;">
+  <img src="img/Effects.png" alt="The Effects Page" width="400">
+  <img src="img/Chooser.jpg" alt="Choosable Effects" width="400">
+</div>
+
 ## The basic controls
 
 Aquanode Music scans your Android device for every .mp3, .flac and .wav in the public folders, from Android's local media index. Hidden folders and `Android/` are skipped. A folder dropdown chooses which folders are shown. When sorted by name, sliding a finger along the alphabet on the right jumps through the list. You can sort your songs by name (the default), by date (the file's own date, newest first), or by most played (every start counts, as does every time a repeating song begins again).
