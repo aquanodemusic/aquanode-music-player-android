@@ -7,8 +7,8 @@ Aquanode Music never connects to any online service, it is strictly local. It al
 Tapping the logo switches between dark and *ink* mode.
 
 <div style="display: flex; gap: 10px;">
-  <img src="img/Effects.png" alt="The Effects Page" width="400">
-  <img src="img/Chooser.png" alt="Choosable Effects" width="400">
+  <img src="img/Effects.jpg" alt="The Effects Page" width="400">
+  <img src="img/Chooser.jpg" alt="Choosable Effects" width="400">
 </div>
 
 ## The basic controls
