@@ -169,19 +169,28 @@ fun MiniPlayer(
                                 val d = durNow
                                 val x0 = down.position.x
                                 val from = posNow
+                                // Fine's relative bar only while Scratch is on: with it off the bar is the whole
+                                // song again, whatever mode Scratch was left in
+                                val fine = sc.on && sc.fine
                                 fun target(x: Float): Double =
-                                    if (sc.fine) (from + (x - x0) / w * sc.fineSeconds.toDouble()).coerceIn(0.0, d)
+                                    if (fine) (from + (x - x0) / w * sc.fineSeconds.toDouble()).coerceIn(0.0, d)
                                     else at(x).toDouble() * d
                                 dragging = true
                                 var t = target(x0)
                                 dragValue = (t / d).toFloat()
                                 if (sc.on) beginNow(t)
+                                // (a resting finger still wobbles a pixel or two: while scratching that would
+                                // move a frozen sound by tens of milliseconds, so such small moves are let be)
+                                val wobble = 2.5f
+                                var lastX = x0
                                 try {
                                     while (true) {
                                         val ev = awaitPointerEvent()
                                         val c = ev.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!c.pressed) break
                                         c.consume()
+                                        if (sc.on && kotlin.math.abs(c.position.x - lastX) < wobble) continue
+                                        lastX = c.position.x
                                         t = target(c.position.x)
                                         dragValue = (t / d).toFloat()
                                         if (sc.on) moveNow(t)

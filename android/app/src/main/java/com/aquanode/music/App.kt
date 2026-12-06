@@ -18,6 +18,7 @@ class App : Application() {
         BuildConfigInfo.version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
         CrashReport.crumb("app started")
         com.aquanode.music.ui.Collapse.init(this)
+        com.aquanode.music.ui.LevelBars.init(this)
         player = PlayerController(this)          // creates the native engine
         FxCatalog.load(NativeEngine.catalog())
         fx = FxChain(this).also { it.restore() }

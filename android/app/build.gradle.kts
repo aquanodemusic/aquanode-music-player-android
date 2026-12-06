@@ -19,8 +19,8 @@ android {
         applicationId = "com.aquanode.music"
         minSdk = 29
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.2.3"
+        versionCode = 17
+        versionName = "1.5.1"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

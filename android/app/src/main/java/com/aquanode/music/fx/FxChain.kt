@@ -60,10 +60,24 @@ data class ScratchState(
     val fine: Boolean = false,
     val fineSeconds: Float = 3f,
     val inertia: Float = 0f,     // Coarse: 0 (off) .. 1, a top speed for the glide
+    val smooth: Float = 0f,      // 0 (one moment) .. 2 s: the slice of the song the scrub and its freeze blend
 )
 
 /** the glide's top speed (times the normal) at an Inertia, as the engine has it */
-fun inertiaTopSpeed(inertia: Float): Float = 32f * Math.pow(1.0 / 64.0, inertia.toDouble()).toFloat()
+fun inertiaTopSpeed(inertia: Float): Float = 32f * Math.pow(0.05 / 32.0, inertia.toDouble()).toFloat()
+
+/** an Inertia saved by an older version (whose knob ended at 0.5x), at the same top speed on today's knob */
+private fun inertiaFromOld(v: Float): Float = (v * (kotlin.math.ln(64.0) / kotlin.math.ln(32.0 / 0.05))).toFloat()
+
+/**
+ * Trance Gate: as many steps as its Rate fits in a bar (1/16: 16, 1/16T: 24, 1/32: 32); a dotted Rate
+ * comes round to the bar line after three bars, so it gets those (1/4.: 8, 1/8.: 16, 1/16.: 32).
+ * Rate's choices: 1/1 1/2 1/4 1/4T 1/4. 1/8 1/8T 1/8. 1/16 1/16T 1/16. 1/32.
+ */
+fun tranceGateSteps(rate: Int): Int = intArrayOf(1, 2, 4, 6, 8, 8, 12, 16, 16, 24, 32, 32).getOrElse(rate) { 16 }
+
+/** Trance Gate's steps grouped as its beats (for the pills' spacing; 0: no grouping) */
+fun tranceGateGroup(rate: Int): Int = intArrayOf(0, 0, 0, 3, 0, 2, 3, 0, 4, 6, 0, 8).getOrElse(rate) { 4 }
 
 /** What one Automation Lane drives: a knob (by id) of a slot (1..4), how much */
 data class LaneTarget(val slot: Int, val paramId: String, val depth: Float = 1f)
@@ -83,10 +97,41 @@ class FxChain(context: Context) {
     private val _interval = MutableStateFlow(IntervalState())
     val interval: StateFlow<IntervalState> = _interval
 
+    // ---- the piano Spectrogram's notes ahead -------------------------------------------------------
+    // While on, the Spectrogram knows exactly what will sound: the five places' effects, the Loop Interval,
+    // Scratch and the Granulator are paused (as they are set they stay, and come back when it is off), and
+    // the Resample is held where it is.
+    private val _lookahead = MutableStateFlow(false)
+    val lookahead: StateFlow<Boolean> = _lookahead
+    /** the place of the Spectrogram looking ahead (-1: none) */
+    var lookaheadSlot = -1
+        private set
+
+    fun setLookahead(on: Boolean, slot: Int = -1) {
+        if (on) lookaheadSlot = slot
+        if (on == _lookahead.value) return
+        com.aquanode.music.CrashReport.crumb("notes ahead: $on")
+        _lookahead.value = on
+        if (on) {
+            onScratchOff?.invoke()
+            NativeEngine.setMasterBypass(true)
+            _granular.value.let { g -> NativeEngine.setGranular(false, g.sizeMs, g.density, g.sprayMs, g.scan, g.pitch, g.pitchSpread, g.stereo, g.reverse, g.mix) }
+            _interval.value.let { iv -> NativeEngine.setInterval(false, iv.start.toDouble(), iv.end.toDouble()) }
+            NativeEngine.setAhead(true)
+        } else {
+            lookaheadSlot = -1
+            NativeEngine.setAhead(false)
+            NativeEngine.setMasterBypass(false)
+            setGranular(_granular.value)
+            setInterval(_interval.value)
+            applyScratch()
+        }
+    }
+
     fun setInterval(i: IntervalState, apply: Boolean = true) {
         val fixed = i.copy(start = i.start.coerceIn(0f, 0.99f), end = i.end.coerceIn(i.start.coerceIn(0f, 0.99f) + 0.01f, 1f))
         _interval.value = fixed
-        if (apply) NativeEngine.setInterval(fixed.on, fixed.start.toDouble(), fixed.end.toDouble())
+        if (apply && !_lookahead.value) NativeEngine.setInterval(fixed.on, fixed.start.toDouble(), fixed.end.toDouble())
         saveSoon()
     }
 
@@ -100,7 +145,7 @@ class FxChain(context: Context) {
             _scratch.value = _scratch.value.copy(on = false)
         }
         _granular.value = g
-        NativeEngine.setGranular(g.on, g.sizeMs, g.density, g.sprayMs, g.scan, g.pitch, g.pitchSpread, g.stereo, g.reverse, g.mix)
+        if (!_lookahead.value) NativeEngine.setGranular(g.on, g.sizeMs, g.density, g.sprayMs, g.scan, g.pitch, g.pitchSpread, g.stereo, g.reverse, g.mix)
         saveSoon()
     }
 
@@ -112,6 +157,7 @@ class FxChain(context: Context) {
         val sc = sc0.copy(
             fineSeconds = (kotlin.math.round(sc0.fineSeconds.coerceIn(0.1f, 10f) * 10f) / 10f),
             inertia = sc0.inertia.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f },
+            smooth = sc0.smooth.let { if (it.isFinite()) it.coerceIn(0f, 2f) else 0f },
         )
         if (sc.on && !_scratch.value.on && _granular.value.on) setGranular(_granular.value.copy(on = false))
         // switched off: a scrub still going ends where it is heard
@@ -128,6 +174,7 @@ class FxChain(context: Context) {
     private fun applyScratch() {
         val sc = _scratch.value
         runCatching { NativeEngine.setScratchInertia(if (sc.fine) 0f else sc.inertia) }
+        runCatching { NativeEngine.setScratchSmooth(sc.smooth) }
     }
 
     private val _lanes = MutableStateFlow<List<LaneTarget?>>(List(4) { null })
@@ -218,7 +265,8 @@ class FxChain(context: Context) {
     private fun reread(slot: Int, s: SlotState) = read(slot, s.module, s.bypass, s.parallel)
 
     fun load(slot: Int, typeId: String): Boolean {
-        com.aquanode.music.CrashReport.crumb("fx: slot ${slot + 1} <- $typeId")
+        if (slot == lookaheadSlot) setLookahead(false)
+        com.aquanode.music.CrashReport.crumb("fx: place ${slot + 1} <- $typeId")
         val m = FxCatalog.byType[typeId] ?: return false
         if (!allowed(m, slot)) return false
         if (_slots.value[slot]?.module?.typeId == "rec.flac") Recording.stopIfRecording()
@@ -230,6 +278,7 @@ class FxChain(context: Context) {
     }
 
     fun unload(slot: Int) {
+        if (slot == lookaheadSlot) setLookahead(false)
         if (_slots.value[slot]?.module?.typeId == "rec.flac") Recording.stopIfRecording()
         NativeEngine.setSlot(slot, "")
         update(slot, null)
@@ -240,6 +289,9 @@ class FxChain(context: Context) {
     fun setParam(slot: Int, p: FxParam, value: Float) {
         val s = _slots.value[slot] ?: return
         NativeEngine.setParam(slot, p.id, value)
+        // Trance Gate: its pills follow the Rate
+        if (s.module.typeId == "fx.trancegate" && p.id == "rate")
+            NativeEngine.setParam(slot, "steps", tranceGateSteps(value.toInt()).toFloat())
         update(slot, reread(slot, s))
         saveSoon()
     }
@@ -249,6 +301,13 @@ class FxChain(context: Context) {
         val s = _slots.value[slot] ?: return
         for ((id, v) in values) NativeEngine.setParam(slot, id, v)
         update(slot, reread(slot, s))
+        saveSoon()
+    }
+
+    /** a module's own state (a drawn curve, a fold) as Aquanode Modular saves it, kept with the chain */
+    fun setCustom(slot: Int, state: String) {
+        if (_slots.value[slot] == null) return
+        NativeEngine.setCustomState(slot, state)
         saveSoon()
     }
 
@@ -284,6 +343,7 @@ class FxChain(context: Context) {
     fun move(slot: Int, to: Int) {
         if (slot == to || !canMove(slot, to)) return
         NativeEngine.moveSlot(slot, to)
+        if (lookaheadSlot == slot) lookaheadSlot = to else if (lookaheadSlot == to) lookaheadSlot = slot
         _slots.value = _slots.value.toMutableList().also { val t = it[slot]; it[slot] = it[to]; it[to] = t }
         // the lanes follow their knobs to the new slots
         _lanes.value = _lanes.value.map { t ->
@@ -299,6 +359,7 @@ class FxChain(context: Context) {
     }
 
     fun setResample(r: ResampleState) {
+        if (_lookahead.value) return   // (held while the Spectrogram looks ahead)
         if (r.on != _resample.value.on || r.semitoneMode != _resample.value.semitoneMode)
             com.aquanode.music.CrashReport.crumb("resample: on=${r.on} semitones=${r.semitoneMode}")
         _resample.value = r
@@ -351,7 +412,7 @@ class FxChain(context: Context) {
                 .put("pitchSpread", g.pitchSpread.toDouble()).put("stereo", g.stereo.toDouble())
                 .put("reverse", g.reverse.toDouble()).put("mix", g.mix.toDouble()))
         }
-        _scratch.value.let { root.put("scratch", JSONObject().put("on", it.on).put("fine", it.fine).put("fineSeconds", it.fineSeconds.toDouble()).put("inertia", it.inertia.toDouble())) }
+        _scratch.value.let { root.put("scratch", JSONObject().put("on", it.on).put("fine", it.fine).put("fineSeconds", it.fineSeconds.toDouble()).put("inertia", it.inertia.toDouble()).put("inertiaRange", 2).put("smooth", it.smooth.toDouble())) }
         _interval.value.let { root.put("interval", JSONObject().put("on", it.on).put("start", it.start.toDouble()).put("end", it.end.toDouble())) }
         root.put("lanes", JSONArray().apply {
             _lanes.value.forEach { t ->
@@ -391,7 +452,9 @@ class FxChain(context: Context) {
                 _scratch.value = ScratchState(
                     it.optBoolean("on") && !_granular.value.on, it.optBoolean("fine"),
                     it.optDouble("fineSeconds", 3.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0.1f, 10f) else 3f },
-                    it.optDouble("inertia", 0.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0f, 1f) else 0f },
+                    it.optDouble("inertia", 0.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0f, 1f) else 0f }
+                        .let { v -> if (it.optInt("inertiaRange", 1) < 2) inertiaFromOld(v) else v },
+                    it.optDouble("smooth", 0.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0f, 2f) else 0f },
                 )
                 applyScratch()
             }
@@ -411,6 +474,8 @@ class FxChain(context: Context) {
                             NativeEngine.setParam(i, p.id, vals.getDouble(p.id).toFloat())
                 val bypass = o.optBoolean("bypass")
                 val parallel = o.optBoolean("parallel")
+                if (m.typeId == "fx.trancegate")
+                    NativeEngine.setParam(i, "steps", tranceGateSteps(NativeEngine.params(i).getOrElse(m.param("rate")?.index ?: 0) { 8f }.toInt()).toFloat())
                 NativeEngine.setBypass(i, bypass)
                 NativeEngine.setParallel(i, parallel)
                 update(i, read(i, m, bypass, parallel))

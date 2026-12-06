@@ -34,6 +34,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +77,7 @@ fun EffectsScreen(
     bottomPadding: Int,
 ) {
     val p = LocalPalette.current
+    val ahead by fx.lookahead.collectAsState()
     LazyColumn(
         Modifier
             .fillMaxSize()
@@ -84,7 +86,19 @@ fun EffectsScreen(
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = bottomPadding.dp + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { ResampleCard(resample) { fx.setResample(it) } }
+        if (ahead) item {
+            // the Spectrogram's notes ahead: what sounds is the song as it is
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(p.accentSoft).padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("The Spectrogram shows the notes ahead: the effects, Loop Interval, Scratch and Granulator are paused " +
+                     "and Resample is held, so it shows the song exactly as you hear it.",
+                    color = p.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                PillButton("Stop", { fx.setLookahead(false) }, active = true)
+            }
+        }
+        item { Box(Modifier.alpha(if (ahead) 0.45f else 1f)) { ResampleCard(resample) { fx.setResample(it) } } }
         item { IntervalCard(fx, interval, songSeconds) }
         item { ScratchCard(scratch) { fx.setScratch(it) } }
         item { GranularCard(granular) { fx.setGranular(it) } }
@@ -97,7 +111,7 @@ fun EffectsScreen(
         }
         item {
             val tempoTypes = setOf("fx.delay", "fx.echo", "fx.dubecho", "fx.tapeecho", "fx.multibanddelay",
-                "fx.reverser", "fx.stutter", "fx.beatrepeat", "fx.wah")
+                "fx.reverser", "fx.stutter", "fx.beatrepeat", "fx.wah", "fx.trancegate", "fx.beatstretcher")
             val synced = slots.any { s -> s != null && s.module.typeId in tempoTypes }
             if (synced) TempoCard(tempo) { fx.setTempo(it) }
         }
@@ -235,7 +249,7 @@ private fun ScratchCard(sc: com.aquanode.music.fx.ScratchState, onChange: (com.a
             Column(Modifier.weight(1f)) {
                 CardTitle("Scratch")
                 if (!Collapse.collapsed("scratch"))
-                    Text("Touch the playhead and the song glides after your finger at its own pitch; where it has caught up, " +
+                    Text("A phase vocoder. Touch the playhead and the song glides after your finger at its own pitch; where it has caught up, " +
                          "it freezes. Let go and it plays on from there. It turns the Granulator off.",
                         color = p.textDim, fontSize = 12.sp)
             }
@@ -250,19 +264,26 @@ private fun ScratchCard(sc: com.aquanode.music.fx.ScratchState, onChange: (com.a
                 else "Coarse: the whole bar is the whole song.",
                 color = p.textDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
             )
+            VSpace(6)
+            Row(verticalAlignment = Alignment.Top) {
             if (!sc.fine) {
-                VSpace(6)
                 Knob("Inertia", sc.inertia,
-                    if (sc.inertia < 0.005f) "Off" else "%.1fx".format(com.aquanode.music.fx.inertiaTopSpeed(sc.inertia)),
+                    com.aquanode.music.fx.inertiaTopSpeed(sc.inertia).let { v ->
+                        if (sc.inertia < 0.005f) "Off" else if (v < 0.095f) "%.2fx".format(v) else "%.1fx".format(v)
+                    },
                     { onChange(sc.copy(inertia = if (it < 0.01f) 0f else it)) }, { onChange(sc.copy(inertia = 0f)) })
             }
+            // Smooth, in both modes: 0 .. 2 s, finer near 0 (a square travel)
+            Knob("Smooth", kotlin.math.sqrt(sc.smooth / 2f),
+                if (sc.smooth < 0.005f) "Off" else if (sc.smooth < 1f) "${(sc.smooth * 1000f).safeRound()} ms" else "%.2f s".format(sc.smooth),
+                { n -> onChange(sc.copy(smooth = if (n < 0.02f) 0f else 2f * n * n)) }, { onChange(sc.copy(smooth = 0f)) })
             if (sc.fine) {
                 // 0.1 .. 10 s on a log travel (finer steps where the spans are short), in 0.1 s steps
                 val norm = (kotlin.math.ln(sc.fineSeconds.coerceIn(0.1f, 10f) / 0.1f) / kotlin.math.ln(100f))
-                VSpace(6)
                 Knob("Bar Span", norm, "%.1f s".format(sc.fineSeconds),
                     { n -> onChange(sc.copy(fineSeconds = 0.1f * Math.pow(100.0, n.toDouble()).toFloat())) },
                     { onChange(sc.copy(fineSeconds = 3f)) })
+            }
             }
         }
     }
@@ -351,7 +372,7 @@ private fun ModulePicker(slot: Int, open: Boolean, onDismiss: () -> Unit, onPick
                     text = {
                         Column {
                             Text(m.name, fontSize = 15.sp)
-                            Text(m.description.substringBefore(". ").take(90), fontSize = 11.sp, maxLines = 1,
+                            Text(m.description, fontSize = 11.sp, maxLines = 1,
                                 overflow = TextOverflow.Ellipsis, color = p.textDim)
                         }
                     },
@@ -415,6 +436,9 @@ private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, sl
                 Icon(Icons.Default.PowerSettingsNew, if (s.bypass) "Turn on" else "Bypass",
                     tint = if (s.bypass) p.textDim.copy(alpha = 0.5f) else p.accent)
             }
+            IconButton(onClick = { fx.unload(index) }, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.Close, "Unload this module", tint = p.textDim, modifier = Modifier.size(20.dp))
+            }
             val up = fx.canMove(index, index - 1)
             val down = fx.canMove(index, index + 1)
             IconButton(onClick = { fx.move(index, index - 1) }, enabled = up, modifier = Modifier.size(32.dp)) {
@@ -429,6 +453,8 @@ private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, sl
         Column(Modifier.alpha(if (s.bypass) 0.45f else 1f)) {
             // the module's own controls (the lanes' Shape and Step sit with each lane below)
             val shown = m.params.filter { s.isVisible(it) && !(isLanes && (it.id.startsWith("shape") || it.id.startsWith("step"))) }
+            // the graphic EQs: their dots on a graph first, then the knobs (of the dot selected)
+            if (m.typeId in EQ_GRAPH_TYPES) { VSpace(10); EqGraph(fx, index, s) }
             if (shown.isNotEmpty()) {
                 VSpace(8)
                 // the knobs together, then the menus and buttons
@@ -447,9 +473,13 @@ private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, sl
             if (m.curve) { VSpace(10); CurveEditor(fx, index, s) }
             if (m.matrix == "spq") { VSpace(10); SpqMatrix(fx, index, s) }
             if (m.matrix == "sine") { VSpace(10); SineExtras(fx, index, s); VSpace(8); SineMatrix(fx, index, s) }
-            if (m.viewer != null) { VSpace(6); Viewer(index, m.viewer, visible && !s.bypass) }
+            if (m.viewer != null) { VSpace(6); Viewer(fx, index, m.viewer, visible && !s.bypass) }
             if (isLanes) { VSpace(10); LanesEditor(fx, s, slots, lanes, visible && !s.bypass) }
             if (m.typeId == "rec.flac") { VSpace(6); RecordPanel() }
+            if (m.typeId == "fx.trancegate") { VSpace(10); TranceGateSteps(fx, index, s) }
+            if (m.typeId == "fx.pitcheq") { VSpace(10); PitchKeys(fx, index, s) }
+            if (m.typeId == "fx.beatstretcher") { VSpace(10); BeatStretcherLanes(fx, index, s) }
+            if (m.typeId == "fx.splinefold") { VSpace(10); SplineEditor(fx, index, s) }
         }
         VSpace(10)
         Row(verticalAlignment = Alignment.CenterVertically) {

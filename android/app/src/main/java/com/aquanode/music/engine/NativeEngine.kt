@@ -60,6 +60,19 @@ object NativeEngine {
     @JvmStatic external fun isScratching(): Boolean
     /** 0: the glide is as fast as it needs; up to 1: a top speed (down to 0.5x) and a slower ease */
     @JvmStatic external fun setScratchInertia(amount: Float)
+    /** Smooth: the scrub hears a slice of the song this long (0 .. 2 s), blended */
+    @JvmStatic external fun setScratchSmooth(seconds: Float)
+    /** the piano Spectrogram's notes ahead: the playing song (and each one loaded after) read whole once more */
+    @JvmStatic external fun setAhead(on: Boolean)
+    /** how much of the song is read for it, 0..1 */
+    @JvmStatic external fun aheadProgress(): Float
+    /** count rows of the piano view at song times t0 + i * dt seconds, as heard at speed; out: count * points dB */
+    @JvmStatic external fun aheadRows(out: FloatArray, points: Int, keyLo: Double, keyHi: Double, order: Int,
+                                      t0: Double, dt: Double, count: Int, speed: Double): Int
+    /** the playing song's bars: the audio thread keeps a copy of the output only while on */
+    @JvmStatic external fun setMeter(on: Boolean)
+    /** the output's level in four bands (dB, about -60 .. 0) into out[0..3]; false while off */
+    @JvmStatic external fun meterBands(out: FloatArray): Boolean
 
     // Automation Lanes (slot 1): lane k drives knob `param` (descriptor index) of `slot`; slot -1: none
     @JvmStatic external fun setLaneTarget(lane: Int, slot: Int, param: Int, depth: Float)

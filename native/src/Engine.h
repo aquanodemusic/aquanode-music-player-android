@@ -13,6 +13,7 @@
 #include "Modules/Shared/SafetyLimiter.h"
 #include "Granular.h"
 #include "Scrub.h"
+#include "Ahead.h"
 
 #include <array>
 #include <atomic>
@@ -121,7 +122,7 @@ public:
     explicit Viewer (Kind k) : kind (k) {}
     const Kind kind;
 
-    static constexpr int kRing = 1 << 15;
+    static constexpr int kRing = 1 << 16;   // (the piano view reads up to 32768 at once, a little in the past)
     void push (float mono) noexcept
     {
         const int p = pos.load (std::memory_order_relaxed);
@@ -159,6 +160,15 @@ struct Unit
     int dryPos { 0 }, latency { 0 };
     bool isLanes { false };     // Automation Lanes: its outputs drive knobs, the sound passes by
     bool feedAll { false };     // every audio input gets the sound (the Vocoder vocodes itself)
+
+    // Glide (Graphic 7 EQ): a knob set from the screen does not jump there - the audio thread moves it
+    // over about 15 ms, every 16 samples, so a dot dragged across the graph sweeps instead of crackling.
+    // (The module itself is unchanged: it hears its knobs moving, as from a cable.)
+    std::unique_ptr<std::atomic<float>[]> glideTarget;   // per knob; NaN: not gliding (set directly)
+    std::vector<int> glideIndices;                       // the knobs that glide (rotary ones)
+    std::vector<bool> glideLog;                          // ... and which of them move in octaves
+    std::atomic<bool> gliding { false };
+    juce::uint32 createdMs { 0 };                        // (restoring a chain right after loading: no glide)
 };
 
 //==============================================================================
@@ -176,6 +186,18 @@ struct SpectrumOptions
     int hop = 0;
 };
 void spectrumColumn (const float* x, int order, double sampleRate, float* out, int maxN, const SpectrumOptions& o);
+
+//==============================================================================
+// The piano view: the newest (1 << maxOrder) samples x as spikes over the 88 keys (key 0 = A0, 27.5 Hz,
+// key 87 = C8), maxN points evenly from keyLo to keyHi (fractional keys), in dB.
+//  Only tones are shown: each spectral peak whose neighbouring bins agree on its frequency (a steady
+//  partial, not noise) becomes one spike, at its reassigned frequency - between two keys when it is
+//  between them - and as loud as the partial (its level read back through the window's own shape).
+//  The lows are measured with longer windows than the highs (A0 and A#0 lie 1.6 Hz apart): below A2
+//  maxOrder, then one order less every octave up to A4, whatever is above A4 with maxOrder - 3.
+//  minOrder: the shortest window's; centred: every window centred on the middle of x (else all end with x)
+void pianoColumn (const float* x, int maxOrder, double sampleRate, float* out, int maxN, double keyLo, double keyHi,
+                  int minOrder = 11, bool centred = false);
 
 //==============================================================================
 // The song's audio around the scratching hand: blocks of the file decoded on demand (by the decoder
@@ -274,8 +296,10 @@ public:
     void scratchEnd();
     bool isScratching() const { return scratchOn.load(); }
     // Inertia 0..1: 0 glides as fast as it needs to (and jumps what lies over 8 s away); above it the
-    // glide gets a top speed (32x down to 0.5x) and eases in and out more slowly, never jumping
+    // glide gets a top speed (32x down to 0.05x) and eases in and out more slowly, never jumping
     void setScratchInertia (float amount) { scratchInertia.store (juce::jlimit (0.0f, 1.0f, amount)); }
+    // Smooth 0..2 s: the scrub (and its freeze) hears a slice of the song that long, blended (Scrub.h)
+    void setScratchSmooth (float seconds) { scratchSmooth.store (juce::jlimit (0.0f, 2.0f, seconds)); }
 
     // --- the chain ----------------------------------------------------------------
     bool setSlot (int slot, const juce::String& typeId);       // empty: unload
@@ -309,6 +333,19 @@ public:
     void recordAcknowledge();
     // the loudest sample before the output's limit since the last call (tests)
     float takePeak() { return peakSeen.exchange (0.0f); }
+
+    // the playing song's bars in the list: the output's level in four bands. Only while the bars are on
+    // does the audio thread keep its last samples (a copy, after everything: the sound is not touched);
+    // the bands are worked out when the screen asks, on the screen's thread.
+    void setMeterOn (bool on) { meterOn.store (on); }
+
+    // the piano Spectrogram's notes ahead: the playing song read once more, whole (Ahead.h); on, every
+    // song loaded is read so
+    void setAhead (bool on);
+    float aheadProgress() const { return ahead.progress(); }
+    int aheadRows (float* out, int maxN, double keyLo, double keyHi, int maxOrder, double t0, double dt, int count, double speed)
+        { return ahead.rows (out, maxN, keyLo, keyHi, maxOrder, t0, dt, count, speed); }
+    bool meterBands (float* out4);
 
     static juce::String catalogJson();
 
@@ -358,7 +395,7 @@ private:
     std::atomic<bool> scratchOn { false }, scratchLanded { false }, awaitingSeek { false };
     std::atomic<double> scratchTarget { 0.0 }, scratchHead { 0.0 };   // file frames
     std::atomic<double> scratchStartVel { 0.0 };
-    std::atomic<float> scratchInertia { 0.0f };
+    std::atomic<float> scratchInertia { 0.0f }, scratchSmooth { 0.0f };
     double sPos { 0.0 }, sVel { 0.0 };                                  // (audio thread)
     float declick { 1.0f };                                             // (audio thread) the source fading in
     bool wasScratching { false };
@@ -391,6 +428,14 @@ private:
     std::array<LaneTarget, 4> laneTargets;
     void clearAllModsLocked();
     std::atomic<float> peakSeen { 0.0f };
+    static constexpr int kMeterRing = 2048;
+    std::array<float, kMeterRing> meterRing {};
+    std::atomic<int> meterPos { 0 };
+    std::atomic<bool> meterOn { false };
+    SongAhead ahead;
+    std::atomic<bool> aheadOn { false };
+    juce::String currentPath;   // (the song last loaded; message thread)
+    void stepGlides (Unit& u);
     float laneSmooth[4] {};                  // (audio thread) the lanes, rounded off a little more
     aquanode::SafetyLimiter limiter;         // the output never passes 0.95; below it, nothing at all
 };

@@ -32,6 +32,8 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +44,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,16 +81,17 @@ class MainActivity : ComponentActivity() {
         val uiPrefs = getSharedPreferences("ui", Context.MODE_PRIVATE)
         setContent {
             var ink by remember { mutableStateOf(uiPrefs.getBoolean("ink", false)) }
+            var focus by remember { mutableStateOf(uiPrefs.getFloat("focus", 0f)) }
             LaunchedEffect(ink) {
                 val style = if (ink) SystemBarStyle.light(AColor.TRANSPARENT, AColor.TRANSPARENT)
                             else SystemBarStyle.dark(AColor.TRANSPARENT)
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
-            AqTheme(ink) {
+            AqTheme(ink, focus) {
                 MainScreen(app, onToggleLook = {
                     ink = !ink
                     uiPrefs.edit().putBoolean("ink", ink).apply()
-                })
+                }, focus = focus, onFocus = { focus = it }, onFocusDone = { uiPrefs.edit().putFloat("focus", focus).apply() })
             }
         }
     }
@@ -100,7 +113,7 @@ private fun audioPermission() =
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MainScreen(app: App, onToggleLook: () -> Unit) {
+fun MainScreen(app: App, onToggleLook: () -> Unit, focus: Float = 0f, onFocus: (Float) -> Unit = {}, onFocusDone: () -> Unit = {}) {
     val p = LocalPalette.current
     val player = app.player
     val fx = app.fx
@@ -132,6 +145,8 @@ fun MainScreen(app: App, onToggleLook: () -> Unit) {
     val interval by fx.interval.collectAsStateWithLifecycle()
     val granular by fx.granular.collectAsStateWithLifecycle()
     val scratch by fx.scratch.collectAsStateWithLifecycle()
+    val ahead by fx.lookahead.collectAsStateWithLifecycle()
+    val autoOff by player.autoTurnOff.collectAsStateWithLifecycle()
 
     LaunchReport(app)
 
@@ -140,6 +155,9 @@ fun MainScreen(app: App, onToggleLook: () -> Unit) {
     AppShell(
         pager = pager,
         onToggleLook = onToggleLook,
+        focus = focus, onFocus = onFocus, onFocusDone = onFocusDone,
+        autoTurnOff = autoOff,
+        onAutoTurnOff = { player.setAutoTurnOff(it) },
         files = {
             FilesScreen(
                 onPlay = { player.playTrack(it) }, onSort = { player.setSort(it) },
@@ -165,8 +183,9 @@ fun MainScreen(app: App, onToggleLook: () -> Unit) {
                 onMode = { player.cycleMode() },
                 onSeek = { player.seekTo(it) },
                 modifier = mod,
-                interval = interval,
-                scratch = scratch,
+                interval = if (ahead) interval.copy(on = false) else interval,
+                // (Scratch rests while the Spectrogram shows the notes ahead)
+                scratch = if (ahead) scratch.copy(on = false) else scratch,
                 onScratchBegin = { player.scratchBegin(it) },
                 onScratchMove = { player.scratchMove(it) },
                 onScratchEnd = { player.scratchEnd(it) },
@@ -180,6 +199,11 @@ fun MainScreen(app: App, onToggleLook: () -> Unit) {
 fun AppShell(
     pager: androidx.compose.foundation.pager.PagerState,
     onToggleLook: () -> Unit,
+    focus: Float,
+    onFocus: (Float) -> Unit,
+    onFocusDone: () -> Unit,
+    autoTurnOff: Boolean,
+    onAutoTurnOff: (Boolean) -> Unit,
     files: @Composable () -> Unit,
     effects: @Composable () -> Unit,
     pill: @Composable (Modifier) -> Unit,
@@ -193,10 +217,12 @@ fun AppShell(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Logo(onClick = onToggleLook)
+                Spacer(Modifier.width(14.dp))
+                FocusKnob(focus, onFocus, onFocusDone)
             }
             // the tabs, as the phone's own music player has them
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(26.dp),
             ) {
@@ -213,6 +239,61 @@ fun AppShell(
                         ) { scope.launch { pager.animateScrollToPage(i) } },
                     )
                 }
+                Spacer(Modifier.weight(1f))
+                // Auto Turn Off: on, Android may pause the music (a video, a call); off, it plays on.
+                // A tap switches it; a finger held on it for 2 seconds says what it does.
+                var info by remember { mutableStateOf(false) }
+                val autoNow by androidx.compose.runtime.rememberUpdatedState(autoTurnOff)
+                val switchNow by androidx.compose.runtime.rememberUpdatedState(onAutoTurnOff)
+                Row(
+                    Modifier
+                        .align(Alignment.CenterVertically)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown()
+                                down.consume()
+                                var held = true
+                                val up = withTimeoutOrNull(2000L) {
+                                    val r = waitForUpOrCancellation()
+                                    held = false
+                                    r
+                                }
+                                if (!held) {
+                                    if (up != null) { up.consume(); switchNow(!autoNow) }
+                                } else {
+                                    info = true
+                                    // (the rest of the touch is the popup's)
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        ev.changes.forEach { it.consume() }
+                                        if (ev.changes.none { it.pressed }) break
+                                    }
+                                }
+                            }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Auto Turn Off", color = if (autoTurnOff) p.text else p.textDim, fontSize = 12.sp, maxLines = 1,
+                        fontFamily = p.titleFamily, fontStyle = p.titleStyle,
+                    )
+                    Switch(
+                        autoTurnOff, null,
+                        modifier = Modifier.scale(0.72f),
+                        colors = SwitchDefaults.colors(checkedTrackColor = p.accent),
+                    )
+                }
+                if (info) androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { info = false },
+                    title = { Text("Auto Turn Off") },
+                    text = {
+                        Text("Turning Auto Turn Off off lets Aquanode Music keep playing even when music plays in another app " +
+                             "(a video, another player, a call).\n\nTurned on, Aquanode Music stops whenever something else " +
+                             "wants to play, as music players usually do - and switching it on while Aquanode Music plays stops it.\n\n" +
+                             "Unplugging headphones always stops it.")
+                    },
+                    confirmButton = { androidx.compose.material3.TextButton({ info = false }) { Text("Close") } },
+                )
             }
             Spacer(Modifier.padding(top = 14.dp))
             HorizontalPager(pager, Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
@@ -261,4 +342,46 @@ private fun LaunchReport(app: App) {
         },
         dismissButton = { androidx.compose.material3.TextButton({ report = null; leftover = false }) { Text("Close") } },
     )
+}
+
+/**
+ * The colour focus: a little knob of the colour circle beside the logo. Turn it (up or right) and the
+ * whole look goes round the colours; it goes on round endlessly. Tap it twice for the app's own blue.
+ */
+@Composable
+private fun FocusKnob(focus: Float, onFocus: (Float) -> Unit, onDone: () -> Unit) {
+    val p = LocalPalette.current
+    val now by androidx.compose.runtime.rememberUpdatedState(focus)
+    val set by androidx.compose.runtime.rememberUpdatedState(onFocus)
+    val done by androidx.compose.runtime.rememberUpdatedState(onDone)
+    val ring = remember { androidx.compose.ui.graphics.Brush.sweepGradient(FOCUS_RING) }
+    androidx.compose.foundation.Canvas(
+        Modifier
+            .size(30.dp)
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { set(0f); done() })
+            }
+            .pointerInput(Unit) {
+                var v = 0f
+                detectDragGestures(
+                    onDragStart = { v = now },
+                    onDragEnd = { done() },
+                    onDragCancel = { done() },
+                ) { change, amount ->
+                    change.consume()
+                    v += (amount.x - amount.y) / (260.dp.toPx())
+                    set(((v % 1f) + 1f) % 1f)
+                }
+            }
+    ) {
+        val r = size.minDimension / 2f
+        val c = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
+        // the circle of colours (turned so the app's own blue sits at the top), the knob's face, its mark
+        rotate(-90f) { drawCircle(ring, r, c) }
+        drawCircle(p.backgroundSolid, r * 0.62f, c)
+        val a = Math.toRadians((focus * 360f - 90f).toDouble())
+        drawLine(p.accent, c + androidx.compose.ui.geometry.Offset((kotlin.math.cos(a) * r * 0.18f).toFloat(), (kotlin.math.sin(a) * r * 0.18f).toFloat()),
+            c + androidx.compose.ui.geometry.Offset((kotlin.math.cos(a) * r * 0.55f).toFloat(), (kotlin.math.sin(a) * r * 0.55f).toFloat()),
+            strokeWidth = 2.5.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
 }

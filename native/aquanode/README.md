@@ -13,4 +13,8 @@ Aquanode Modular is licensed under the GNU AGPL v3 (`LICENSE`). Rubber Band keep
 and notes (`Plugins/AudioStretcher/Code/Rubberband/COPYING`, `README.md`, and `../LICENSE.txt`,
 `../CREDITS.txt`).
 
+`native/src/AppStubs.cpp` stands in for the synthesizer's built-in wavetables, which Filter Table EQ's Load menu would read; the app offers its seven own tables.
+
+One file differs from Aquanode Modular, for now: `Modules/Effects/Dynamics/TranceGateModule.cpp` has connected steps (`tie0`..`tie31`, hidden): a step connected to the next, both on, keeps the gate open through to it. (Graphic 7 EQ's smooth dragging is done by the app's engine, `native/src/Engine.cpp`; its file is unchanged.)
+
 When Aquanode Modular changes, copy the changed files over again from its `Source/`.

@@ -77,13 +77,13 @@ fun LanesEditor(fx: FxChain, s: SlotState, slots: List<SlotState?>, lanes: List<
     }
 
     Column {
-        PillButton("Fill slots 2 to 5 with random effects", { confirm = true })
+        PillButton("Fill places 2 to 5 with random effects", { confirm = true })
         if (confirm) AlertDialog(
             onDismissRequest = { confirm = false },
             confirmButton = { TextButton({ confirm = false; fx.fillWithRandomEffects() }) { Text("Fill them") } },
             dismissButton = { TextButton({ confirm = false }) { Text("Keep my effects") } },
             title = { Text("Four random effects?") },
-            text = { Text("This replaces whatever is in slots 2 to 5 with four effects, each played by one of the lanes.") },
+            text = { Text("This replaces whatever is in places 2 to 5 with four effects, each played by one of the lanes.") },
         )
         for (k in 0 until 4) {
             VSpace(10)
@@ -143,7 +143,7 @@ private fun LaneTargetPicker(t: LaneTarget?, slots: List<SlotState?>, modifier: 
     val label = t?.let { tt ->
         val st = slots.getOrNull(tt.slot)
         val prm = st?.module?.param(tt.paramId)
-        if (st == null || prm == null) null else "Slot ${tt.slot + 1} · ${st.module.name} · ${prm.label}"
+        if (st == null || prm == null) null else "Place ${tt.slot + 1} · ${st.module.name} · ${prm.label}"
     } ?: "Drives nothing yet"
     Column(modifier.padding(vertical = 4.dp)) {
         Text("Drives", color = p.textDim, fontSize = 11.sp, fontFamily = p.titleFamily, fontStyle = p.titleStyle,
@@ -168,7 +168,7 @@ private fun LaneTargetPicker(t: LaneTarget?, slots: List<SlotState?>, modifier: 
                     if (targets.isEmpty()) continue
                     any = true
                     HorizontalDivider()
-                    Text("Slot ${slot + 1} · ${st.module.name}", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    Text("Place ${slot + 1} · ${st.module.name}", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 2.dp))
                     targets.forEach { prm ->
                         val on = t?.slot == slot && t.paramId == prm.id
@@ -179,7 +179,7 @@ private fun LaneTargetPicker(t: LaneTarget?, slots: List<SlotState?>, modifier: 
                         )
                     }
                 }
-                if (!any) Text("Put effects into slots 2 to 5 first.", color = p.textDim, fontSize = 13.sp,
+                if (!any) Text("Put effects into places 2 to 5 first.", color = p.textDim, fontSize = 13.sp,
                     modifier = Modifier.padding(16.dp))
             }
         }
@@ -220,7 +220,7 @@ fun RecordPanel() {
         }
         VSpace(8)
         Text(
-            st.message ?: "Records what reaches this slot while a song plays (Resample and slots 1 to 4 included), up to 3 minutes. " +
+            st.message ?: "Records what reaches it while a song plays (Resample and the effects in places 1 to 4 included), up to 3 minutes. " +
                 "Each take becomes a new file, output1.flac, output2.flac … in Music/AquanodeMusic.",
             color = p.textDim, fontSize = 12.sp,
         )

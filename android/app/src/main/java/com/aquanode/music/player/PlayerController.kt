@@ -385,6 +385,25 @@ class PlayerController(private val app: Context) {
     }
 
     // ---- audio focus, and headphones pulled out ---------------------------------------
+    /**
+     * Auto Turn Off (on by default): the player gives way when Android asks it to (a video, another
+     * app's sound, a call). Off: it holds no audio focus at all, so nothing else can stop it - it plays
+     * on alongside whatever starts (only the user, the media controls or unplugged headphones pause it).
+     * Switching it on again while it plays pauses it.
+     */
+    val autoTurnOff = MutableStateFlow(prefs.getBoolean("autoTurnOff", true))
+
+    fun setAutoTurnOff(on: Boolean) {
+        autoTurnOff.value = on
+        prefs.edit().putBoolean("autoTurnOff", on).apply()
+        com.aquanode.music.CrashReport.crumb("auto turn off: $on")
+        pausedByFocusLoss = false
+        // switched back on: Aquanode Music gives way at once (it stops; whatever else plays goes on, as
+        // it takes no audio focus here - it asks for it again when it is played)
+        if (on) { if (_state.value.isPlaying) pause() }
+        else audioManager.abandonAudioFocusRequest(focusRequest)
+    }
+
     private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(
             AudioAttributes.Builder()
@@ -393,6 +412,7 @@ class PlayerController(private val app: Context) {
                 .build()
         )
         .setOnAudioFocusChangeListener { change ->
+            if (!autoTurnOff.value) { pausedByFocusLoss = false; return@setOnAudioFocusChangeListener }
             when (change) {
                 AudioManager.AUDIOFOCUS_LOSS -> { pausedByFocusLoss = false; if (_state.value.isPlaying) pause() }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (_state.value.isPlaying) { pausedByFocusLoss = true; pause() }
@@ -409,7 +429,7 @@ class PlayerController(private val app: Context) {
     }
 
     private fun requestFocus() {
-        audioManager.requestAudioFocus(focusRequest)
+        if (autoTurnOff.value) audioManager.requestAudioFocus(focusRequest)
         if (!noisyRegistered) {
             ContextCompat.registerReceiver(app, noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
                 ContextCompat.RECEIVER_NOT_EXPORTED)

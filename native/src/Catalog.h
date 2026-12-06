@@ -19,6 +19,7 @@ struct CatalogEntry
 
 const std::vector<CatalogEntry>& catalog();
 const CatalogEntry* findCatalogEntry (const juce::String& typeId);
+const char* catalogBlurb (const juce::String& typeId);   // the picker's one-line explainer (nullptr: none)
 
 // the viewer modules (not Aquanode Modular modules: the app's own taps)
 inline bool isViewerType (const juce::String& t) { return t.startsWith ("view."); }

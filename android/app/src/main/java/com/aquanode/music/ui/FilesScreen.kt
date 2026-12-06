@@ -1,10 +1,5 @@
 package com.aquanode.music.ui
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,9 +22,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
@@ -40,7 +37,16 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.aquanode.music.engine.NativeEngine
+import kotlinx.coroutines.isActive
+import kotlin.math.max
+import kotlin.math.min
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -50,6 +56,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
@@ -241,17 +248,24 @@ private fun TrackList(
                 m
             }
             var bubble by remember { mutableStateOf<Char?>(null) }
-            AlphabetBar(
+            Column(
                 Modifier.align(Alignment.CenterEnd).padding(end = 4.dp, bottom = bottomPadding.dp),
-                onLetter = { letter ->
-                    bubble = letter
-                    val i = firstIndex[letter]
-                        ?: ALPHABET.dropWhile { it != letter }.firstNotNullOfOrNull { firstIndex[it] }
-                        ?: (tracks.size - 1)
-                    scope.launch { state.scrollToItem(i) }
-                },
-                onRelease = { bubble = null },
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                AlphabetBar(
+                    Modifier,
+                    onLetter = { letter ->
+                        bubble = letter
+                        val i = firstIndex[letter]
+                            ?: ALPHABET.dropWhile { it != letter }.firstNotNullOfOrNull { firstIndex[it] }
+                            ?: (tracks.size - 1)
+                        scope.launch { state.scrollToItem(i) }
+                    },
+                    onRelease = { bubble = null },
+                )
+                Spacer(Modifier.height(6.dp))
+                BackToTop(state)
+            }
             bubble?.let { b ->
                 val p = LocalPalette.current
                 Box(
@@ -264,6 +278,45 @@ private fun TrackList(
 }
 
 private val ALPHABET = listOf('#') + ('A'..'Z').toList()
+
+/**
+ * Below the alphabet: a little round arrow back to the top of the list, in one quick sweep. It fades out
+ * as the list nears its top (over the first few songs) and is gone, and does nothing, at the very top.
+ */
+@Composable
+private fun BackToTop(state: androidx.compose.foundation.lazy.LazyListState) {
+    val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val fadeOver = with(density) { 360.dp.toPx() }
+    val shown by remember {
+        derivedStateOf {
+            // how far from the top (the rows are about 70 dp each), faded in over the first ~360 dp
+            val px = state.firstVisibleItemIndex * with(density) { 70.dp.toPx() } + state.firstVisibleItemScrollOffset
+            (px / fadeOver).coerceIn(0f, 1f)
+        }
+    }
+    val alpha by androidx.compose.animation.core.animateFloatAsState(shown, label = "toTop")
+    Box(
+        Modifier
+            .size(22.dp)
+            .alpha(alpha)
+            .clip(CircleShape)
+            .background(p.accent)
+            .then(
+                if (shown > 0.05f) Modifier.clickable {
+                    scope.launch {
+                        // far down: most of the way at once, then a short glide to the top
+                        if (state.firstVisibleItemIndex > 12) state.scrollToItem(12)
+                        state.animateScrollToItem(0)
+                    }
+                } else Modifier
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Default.ArrowUpward, "Back to the top", tint = p.backgroundSolid, modifier = Modifier.size(15.dp))
+    }
+}
 
 /** the letter a song files under: its first letter or digit, without accents ("(val)Liam" -> V, "Ödland" -> O) */
 private fun firstLetter(name: String): Char {
@@ -355,19 +408,82 @@ fun Cover(t: Track?, sizeDp: Int, corner: Int = 12) {
     }
 }
 
+/** whether the playing song shows its level bars (tap them away, tap the empty spot to bring them back) */
+object LevelBars {
+    private var prefs: android.content.SharedPreferences? = null
+    var on by mutableStateOf(true)
+        private set
+
+    fun init(context: android.content.Context) {
+        prefs = context.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE).also { on = it.getBoolean("levelBars", true) }
+    }
+
+    fun toggle() {
+        on = !on
+        prefs?.edit()?.putBoolean("levelBars", on)?.apply()
+    }
+
+    // How many bars are showing. When the song changes, the new song's row may show its bars before the
+    // old row has let go of its own (each row is composed apart): counted, the old row going away can't
+    // switch the engine's copy off under the new one.
+    private var users = 0
+
+    fun acquire() { if (users++ == 0) NativeEngine.setMeter(true) }
+    fun release() { if (users > 0 && --users == 0) NativeEngine.setMeter(false) }
+}
+
+// (each band's usual level in music differs: the highs a little lifted so the four bars move alike)
+private val BAND_LIFT = floatArrayOf(0f, 1f, 3f, 6f)
+
+/**
+ * Four bars: what is heard, in four bands (lows, low mids, high mids, highs), from the engine's output.
+ * Only while they are on does the engine keep a copy of its output and work the bands out.
+ */
 @Composable
 private fun PlayingBars(playing: Boolean) {
     val p = LocalPalette.current
-    val tr = rememberInfiniteTransition(label = "bars")
-    val phases = (0 until 3).map { i ->
-        tr.animateFloat(0.25f, 1f, infiniteRepeatable(tween(420 + i * 130), RepeatMode.Reverse), label = "b$i")
+    val on = LevelBars.on
+    val levels = remember { mutableStateListOf(0f, 0f, 0f, 0f) }
+    if (on) {
+        DisposableEffect(Unit) {
+            LevelBars.acquire()
+            onDispose { LevelBars.release() }
+        }
+        LaunchedEffect(playing) {
+            val raw = FloatArray(4)
+            var last = 0L
+            while (isActive) {
+                val t = withFrameNanos { it }
+                val dt = if (last == 0L) 0.016f else ((t - last) / 1e9f).coerceIn(0f, 0.1f)
+                last = t
+                val got = playing && runCatching { NativeEngine.meterBands(raw) }.getOrDefault(false)
+                if (playing && !got) {
+                    // (shown and playing, yet the engine isn't keeping its copy: it is told again)
+                    runCatching { NativeEngine.setMeter(true) }
+                }
+                for (b in 0 until 4) {
+                    val target = if (got) ((raw[b] + BAND_LIFT[b] + 50f) / 44f).coerceIn(0f, 1f) else 0f
+                    val cur = levels[b]
+                    // up quickly, down slowly (as a level meter falls back)
+                    levels[b] = if (target > cur) cur + (target - cur) * min(1f, dt * 30f) else max(target, cur - dt * 1.6f)
+                }
+                if (!playing && levels.all { it < 0.001f }) break
+            }
+        }
     }
-    Canvas(Modifier.size(width = 16.dp, height = 16.dp)) {
-        val w = size.width / 5f
-        for (i in 0 until 3) {
-            val f = if (playing) phases[i].value else 0.3f
-            val x = w * (0.5f + i * 2f)
-            drawLine(p.accent, Offset(x, size.height), Offset(x, size.height * (1f - f)), strokeWidth = w, cap = StrokeCap.Round)
+    Box(
+        Modifier
+            .size(width = 26.dp, height = 26.dp)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { LevelBars.toggle() },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (on) Canvas(Modifier.size(width = 18.dp, height = 16.dp)) {
+            val w = size.width / 7f
+            for (i in 0 until 4) {
+                val f = 0.12f + 0.88f * levels[i]
+                val x = w * (0.5f + i * 2f)
+                drawLine(p.accent, Offset(x, size.height), Offset(x, size.height * (1f - f)), strokeWidth = w, cap = StrokeCap.Round)
+            }
         }
     }
 }

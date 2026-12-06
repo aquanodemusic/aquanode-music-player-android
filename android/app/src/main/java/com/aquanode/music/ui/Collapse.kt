@@ -22,7 +22,11 @@ object Collapse {
         prefs = context.getSharedPreferences("collapsed", Context.MODE_PRIVATE).also { p ->
             p.all.forEach { (k, v) -> if (v is Boolean) state[k] = v }
         }
+        // the global cards (Resample, Loop Interval, Scratch, Granulator) start folded at every launch
+        for (k in startFolded) state[k] = true
     }
+
+    private val startFolded = listOf("resample", "interval", "scratch", "granular")
 
     fun collapsed(key: String) = state[key] ?: false
 

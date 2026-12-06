@@ -207,6 +207,8 @@ void Engine::load (const juce::String& path, bool autoPlay)
     loadState.store (1);
     playing.store (false);
     autoPlayOnReady.store (autoPlay);
+    currentPath = path;
+    if (aheadOn.load()) ahead.want (path);
     {
         std::lock_guard<std::mutex> lk (cmdMutex);
         pendingPath = path;
@@ -214,6 +216,12 @@ void Engine::load (const juce::String& path, bool autoPlay)
         pendingSeek = -1;
     }
     cmdCv.notify_all();
+}
+
+void Engine::setAhead (bool on)
+{
+    aheadOn.store (on);
+    if (on) ahead.want (currentPath); else ahead.stop();
 }
 
 void Engine::seek (double seconds)
@@ -388,10 +396,11 @@ void Engine::renderScratch (float* outL, float* outR, int n)
     }
     const double hop = scrub.hopSize();
     const double tau = 0.3 * sr;                     // the glide: about a third of the way each 0.12 s
-    // Inertia: a top speed (32x at 0, 0.5x at 1) and a slower ease in and out
+    // Inertia: a top speed (32x at 0, down to 0.05x at 1, evenly in octaves) and a slower ease in and out
     const double inertia = (double) scratchInertia.load (std::memory_order_relaxed);
-    const double aV = 1.0 - std::exp (-hop / ((0.06 + 0.5 * inertia) * sr));
-    const double vMax = 32.0 * std::pow (1.0 / 64.0, inertia) * ratio;
+    const double octaves = inertia * std::log2 (32.0 / 0.05);           // (as many octaves down as before per 0.5x step)
+    const double aV = 1.0 - std::exp (-hop / ((0.06 + 0.5 * octaves / 6.0) * sr));
+    const double vMax = 32.0 * std::pow (0.05 / 32.0, inertia) * ratio;
     const double vMin = juce::jmin (0.08, 0.5 * vMax / ratio) * ratio;   // and it does arrive
     const double maxLag = inertia > 0.0 ? 1.0e18 : 8.0 * fr;             // without inertia, further than 8 s: it jumps the rest
     auto next = [&]() -> double
@@ -417,6 +426,7 @@ void Engine::renderScratch (float* outL, float* outR, int n)
     };
     // the Resample's pitch stays on while scrubbing: each frame is read at its speed (the time is the finger's)
     const double pitch = juce::jlimit (0.25, 4.0, speed.load());
+    scrub.setSmooth ((double) scratchSmooth.load (std::memory_order_relaxed));
     scrub.render (outL, outR, n, ratio * pitch, [this] (double f, float& l, float& r) { scratch.at (f, l, r); }, next);
     posFrames.store ((int64_t) sPos);
 }
@@ -735,6 +745,8 @@ void Engine::render (float* outL, float* outR, int n)
                         s->viewer->push (0.5f * (frame[0] + frame[1]));
                         continue;
                     }
+                    if ((i & 15) == 0 && s->gliding.load (std::memory_order_relaxed) && s->mod != nullptr)
+                        stepGlides (*s);
                     if (s->feedAll)
                     {
                         int ii = 0;
@@ -783,6 +795,82 @@ void Engine::render (float* outL, float* outR, int n)
         outL[i] = juce::jlimit (-1.0f, 1.0f, l);
         outR[i] = juce::jlimit (-1.0f, 1.0f, r);
     }
+
+    // the bars' copy of what is heard (only while they are on)
+    if (meterOn.load (std::memory_order_relaxed))
+    {
+        int pos = meterPos.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i)
+        {
+            meterRing[(size_t) pos] = 0.5f * (outL[i] + outR[i]);
+            pos = (pos + 1) & (kMeterRing - 1);
+        }
+        meterPos.store (pos, std::memory_order_release);
+    }
+}
+
+// (audio thread) the gliding knobs a step nearer where the screen put them
+void Engine::stepGlides (Unit& u)
+{
+    const double sr = juce::jmax (8000.0, outRate.load (std::memory_order_relaxed));
+    const float k = (float) (1.0 - std::exp (-16.0 / (0.015 * sr)));
+    bool any = false;
+    for (size_t j = 0; j < u.glideIndices.size(); ++j)
+    {
+        const int idx = u.glideIndices[j];
+        const float target = u.glideTarget[(size_t) idx].load (std::memory_order_relaxed);
+        if (std::isnan (target)) continue;
+        const float cur = u.mod->getParameterBase (idx);
+        float next;
+        if (u.glideLog[j] && cur > 0.0f && target > 0.0f)
+        {
+            next = cur * std::pow (target / cur, k);
+            if (std::abs (std::log (next / target)) < 1.0e-4f) next = target;
+        }
+        else
+        {
+            next = cur + (target - cur) * k;
+            if (std::abs (next - target) < 1.0e-3f) next = target;
+        }
+        u.mod->setParameterByIndex (idx, next);
+        if (next == target)
+        {
+            float expected = target;   // (done, unless the screen moved it on meanwhile)
+            u.glideTarget[(size_t) idx].compare_exchange_strong (expected, std::numeric_limits<float>::quiet_NaN());
+        }
+        else
+            any = true;
+    }
+    if (! any) u.gliding.store (false, std::memory_order_relaxed);
+}
+
+bool Engine::meterBands (float* out4)
+{
+    constexpr int order = 10, N = 1 << order;
+    if (! meterOn.load()) return false;
+    static thread_local juce::dsp::FFT fft (order);
+    static thread_local std::vector<float> buf;
+    buf.assign ((size_t) N * 2, 0.0f);
+    const int end = meterPos.load (std::memory_order_acquire);
+    for (int i = 0; i < N; ++i)
+    {
+        const float w = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) (N - 1));
+        buf[(size_t) i] = meterRing[(size_t) ((end - N + i + kMeterRing) & (kMeterRing - 1))] * w;
+    }
+    fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+    // four bands: lows, low mids, high mids, highs
+    const double sr = juce::jmax (8000.0, outRate.load());
+    const double edges[5] = { 30.0, 200.0, 1000.0, 4000.0, juce::jmin (14000.0, sr * 0.45) };
+    const double ref = (double) N / 4.0;   // a full-scale sine's peak bin (Hann)
+    for (int b = 0; b < 4; ++b)
+    {
+        const int k0 = juce::jlimit (1, N / 2, (int) std::floor (edges[b] * N / sr));
+        const int k1 = juce::jlimit (k0, N / 2, (int) std::ceil (edges[b + 1] * N / sr));
+        double e = 0.0;
+        for (int k = k0; k <= k1; ++k) e += (double) buf[(size_t) k] * buf[(size_t) k];
+        out4[b] = (float) (10.0 * std::log10 (e / (ref * ref) + 1.0e-12));
+    }
+    return true;
 }
 
 //==============================================================================
@@ -828,6 +916,22 @@ std::unique_ptr<Unit> Engine::makeUnit (const juce::String& typeId, double sr)
     }
     u->mod->setInputConnected (u->audioIn, true);
     u->isLanes = typeId == "util.autolanes";
+    u->createdMs = juce::Time::getMillisecondCounter();
+    if (typeId == "filter.graphic7" && u->mod != nullptr)
+    {
+        // its filters' knobs glide (it works out its filters from them every 16 samples, without smoothing)
+        const auto& ps = u->mod->getDescriptor().params;
+        u->glideTarget.reset (new std::atomic<float>[ps.size()]);
+        for (size_t i = 0; i < ps.size(); ++i)
+        {
+            u->glideTarget[i].store (std::numeric_limits<float>::quiet_NaN());
+            if (ps[i].type == ParamType::Rotary)
+            {
+                u->glideIndices.push_back ((int) i);
+                u->glideLog.push_back (ps[i].logarithmic && ps[i].minValue > 0.0f);
+            }
+        }
+    }
     u->feedAll = typeId == "fx.vocode";
 
     if (auto* e = findCatalogEntry (typeId))
@@ -960,6 +1064,18 @@ void Engine::setParam (int slot, const juce::String& id, float value)
         auto& m = *slots[(size_t) slot]->mod;
         if (auto* p = m.getDescriptor().findParam (id))
         {
+            auto& u = *slots[(size_t) slot];
+            const int idx = (int) (p - m.getDescriptor().params.data());
+            const bool glide = u.glideTarget != nullptr && idx >= 0
+                               && std::find (u.glideIndices.begin(), u.glideIndices.end(), idx) != u.glideIndices.end()
+                               && juce::Time::getMillisecondCounter() - u.createdMs > 400;
+            if (glide)
+            {
+                u.glideTarget[(size_t) idx].store (juce::jlimit (p->minValue, p->maxValue, value));
+                u.gliding.store (true);
+                return;
+            }
+            if (u.glideTarget != nullptr && idx >= 0) u.glideTarget[(size_t) idx].store (std::numeric_limits<float>::quiet_NaN());
             m.setParameter (id, juce::jlimit (p->minValue, p->maxValue, value));
             if (slots[(size_t) slot]->isLanes && id.startsWith ("shape"))
                 lanesaccess::followShape (&m);
@@ -973,9 +1089,16 @@ std::vector<float> Engine::getParams (int slot)
     std::vector<float> v;
     if (slot >= 0 && slot < kNumSlots && slots[(size_t) slot] != nullptr && slots[(size_t) slot]->mod != nullptr)
     {
-        auto& m = *slots[(size_t) slot]->mod;
+        auto& u = *slots[(size_t) slot];
+        auto& m = *u.mod;
+        int idx = 0;
         for (auto& p : m.getDescriptor().params)
-            v.push_back (m.getParameter (p.id));
+        {
+            // (a gliding knob reads where it is going, so the screen doesn't see it lag)
+            const float t = u.glideTarget != nullptr ? u.glideTarget[(size_t) idx].load() : std::numeric_limits<float>::quiet_NaN();
+            v.push_back (std::isnan (t) ? m.getParameter (p.id) : t);
+            ++idx;
+        }
     }
     return v;
 }
@@ -1050,6 +1173,7 @@ int Engine::viewerSpectrum (int slot, int what, float* out, int maxN, double loH
     if (slot < 0 || slot >= kNumSlots || slots[(size_t) slot] == nullptr || slots[(size_t) slot]->viewer == nullptr || maxN <= 0)
         return 0;
     auto& v = *slots[(size_t) slot]->viewer;
+    const int requestedOrder = order;
     order = juce::jlimit (9, 14, order);
     const int size = 1 << order;
     const double nyq = outRate.load() * 0.5;
@@ -1059,6 +1183,33 @@ int Engine::viewerSpectrum (int slot, int what, float* out, int maxN, double loH
     o.reassign = (flags & 1) != 0;
     o.smooth = (flags & 2) != 0;
     static thread_local std::vector<float> samples;
+
+    if ((flags & 4) != 0)
+    {
+        // the piano view: loHz / hiHz are keys here, order the longest window's
+        const int maxOrder = juce::jlimit (12, 15, requestedOrder);
+        const int len = 1 << maxOrder;
+        const double kLo = juce::jlimit (0.0, 86.0, loHz), kHi = juce::jlimit (kLo + 1.0, 87.0, hiHz);
+        samples.assign ((size_t) len, 0.0f);
+        if (what == 1)
+        {
+            v.latest (samples.data(), len);
+            pianoColumn (samples.data(), maxOrder, outRate.load(), out, maxN, kLo, kHi);
+            return maxN;
+        }
+        columns = juce::jlimit (1, 8, columns);
+        const int now = v.position();
+        const int since = (now - v.lastRead) & (Viewer::kRing - 1);
+        const int hop = juce::jlimit (16, 8192, since / columns);
+        for (int c = 0; c < columns; ++c)
+        {
+            const int end = (now - (columns - 1 - c) * hop) & (Viewer::kRing - 1);
+            v.window (samples.data(), len, end);
+            pianoColumn (samples.data(), maxOrder, outRate.load(), out + (size_t) c * (size_t) maxN, maxN, kLo, kHi);
+        }
+        v.lastRead = now;
+        return maxN * columns;
+    }
     samples.assign ((size_t) size, 0.0f);
 
     if (what == 1)
@@ -1082,6 +1233,125 @@ int Engine::viewerSpectrum (int slot, int what, float* out, int maxN, double loH
     }
     v.lastRead = now;
     return maxN * columns;
+}
+
+namespace
+{
+    // one of the piano view's window lengths: its window, the window's derivative, its FFT
+    struct PianoRes
+    {
+        int order { 0 };
+        std::unique_ptr<juce::dsp::FFT> fft;
+        std::vector<float> h, dh, fh, fd;
+        double wsum { 0.0 };
+        void prepare (int o)
+        {
+            if (order == o) return;
+            order = o;
+            const int n = 1 << o;
+            fft = std::make_unique<juce::dsp::FFT> (o);
+            h.resize ((size_t) n); dh.resize ((size_t) n);
+            fh.assign ((size_t) n * 2, 0.0f); fd.assign ((size_t) n * 2, 0.0f);
+            wsum = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double a = juce::MathConstants<double>::twoPi * i / (n - 1);
+                h[(size_t) i]  = (float) (0.5 - 0.5 * std::cos (a));
+                dh[(size_t) i] = (float) (juce::MathConstants<double>::pi / (n - 1) * std::sin (a));
+                wsum += h[(size_t) i];
+            }
+        }
+    };
+
+    // the Hann window's response d bins away from a partial, against its peak
+    inline double hannGain (double d)
+    {
+        d = std::abs (d);
+        if (d < 1.0e-6) return 1.0;
+        if (std::abs (d - 1.0) < 1.0e-6) return 0.5;
+        const double pd = juce::MathConstants<double>::pi * d;
+        return std::abs (std::sin (pd) / pd / (1.0 - d * d));
+    }
+}
+
+void pianoColumn (const float* x, int maxOrder, double sr, float* out, int maxN, double keyLo, double keyHi, int minOrder, bool centred)
+{
+    static thread_local PianoRes res[4];
+    static thread_local std::vector<double> acc;
+    acc.assign ((size_t) maxN, 0.0);
+    const double span = juce::jmax (1.0e-3, keyHi - keyLo);
+    const int total = 1 << maxOrder;
+    // the bands of keys and their window lengths: below A2, A2 .. A3, A3 .. A4, above A4
+    // (the borders lie between two notes, so a note's partial is never counted in two bands)
+    const double edges[5] = { -100.0, 23.5, 35.5, 47.5, 200.0 };
+    for (int band = 0; band < 4; ++band)
+    {
+        const double kLo = juce::jmax (edges[band], keyLo - 0.5), kHi = juce::jmin (edges[band + 1], keyHi + 0.5);
+        if (kHi <= kLo) continue;
+        const int order = juce::jmax (minOrder, maxOrder - band);
+        auto& r = res[band];
+        r.prepare (order);
+        const int n = 1 << order;
+        const float* xs = x + (centred ? (total - n) / 2 : total - n);   // (every window ends now, or all share a middle)
+        for (int i = 0; i < n; ++i)
+        {
+            r.fh[(size_t) i] = xs[i] * r.h[(size_t) i];
+            r.fd[(size_t) i] = xs[i] * r.dh[(size_t) i];
+        }
+        std::fill (r.fh.begin() + n, r.fh.end(), 0.0f);
+        std::fill (r.fd.begin() + n, r.fd.end(), 0.0f);
+        r.fft->performRealOnlyForwardTransform (r.fh.data(), true);
+        r.fft->performRealOnlyForwardTransform (r.fd.data(), true);
+
+        const double binHz = sr / n;
+        const int bins = n / 2;
+        auto pw = [&] (int b) { const double re = r.fh[(size_t) 2 * b], im = r.fh[(size_t) 2 * b + 1]; return re * re + im * im; };
+        // a bin's instantaneous frequency, in bins from the bin itself (frequency reassignment)
+        auto dkOf = [&] (int b, double p)
+        {
+            const double re = r.fh[(size_t) 2 * b], im = r.fh[(size_t) 2 * b + 1];
+            const double dre = r.fd[(size_t) 2 * b], dim = r.fd[(size_t) 2 * b + 1];
+            return -(dim * re - dre * im) / p * n / juce::MathConstants<double>::twoPi;
+        };
+        const double fLo = 27.5 * std::exp2 (kLo / 12.0), fHi = 27.5 * std::exp2 (kHi / 12.0);
+        const int b0 = juce::jmax (2, (int) std::floor (fLo / binHz) - 2);
+        const int b1 = juce::jmin (bins - 3, (int) std::ceil (fHi / binHz) + 2);
+        const double ampNorm = 2.0 / juce::jmax (1.0, r.wsum);
+        for (int b = b0; b <= b1; ++b)
+        {
+            const double p = pw (b);
+            if (p < 1.0e-16 || p <= pw (b - 1) || p < pw (b + 1)) continue;   // a peak
+            const double dk = dkOf (b, p);
+            if (std::abs (dk) > 0.6) continue;                                  // it is where it says
+            // its neighbours point at the same frequency: one steady partial, not noise
+            const double here = b + dk;
+            bool steady = true;
+            for (int j : { b - 1, b + 1 })
+            {
+                const double pj = pw (j);
+                if (pj > 0.1 * p && std::abs (j + dkOf (j, pj) - here) > 0.35) { steady = false; break; }
+            }
+            if (! steady) continue;
+            // and it stands out of what is around it (a tone does by far; noise's chance peaks do not)
+            {
+                double around[12];
+                int m = 0;
+                for (int k = 3; k <= 8; ++k) { around[m++] = pw (juce::jmax (0, b - k)); around[m++] = pw (juce::jmin (bins - 1, b + k)); }
+                std::nth_element (around, around + m / 2, around + m);
+                if (p < 12.0 * around[m / 2]) continue;
+            }
+            const double f = here * binHz;
+            if (f <= 0.0) continue;
+            const double key = 12.0 * std::log2 (f / 27.5);
+            if (key < kLo || key >= kHi) continue;
+            const double amp = std::sqrt (p) * ampNorm / hannGain (dk);
+            if (amp < 1.0e-4) continue;   // (-80 dB)
+            const long idx = std::lround ((key - keyLo) / span * (maxN - 1));
+            if (idx >= 0 && idx < maxN) acc[(size_t) idx] += amp * amp;
+        }
+    }
+    for (int i = 0; i < maxN; ++i)
+        out[i] = acc[(size_t) i] > 0.0 ? (float) (10.0 * std::log10 (acc[(size_t) i])) : -120.0f;
 }
 
 void spectrumColumn (const float* x, int order, double sr, float* out, int maxN, const SpectrumOptions& o)
@@ -1226,6 +1496,7 @@ juce::String Engine::catalogJson()
         m->setProperty ("typeId", juce::String (e.typeId));
         m->setProperty ("group", juce::String (e.group));
         const juce::String t (e.typeId);
+        const char* blurb = catalogBlurb (t);
 
         if (isViewerType (t))
         {
@@ -1234,6 +1505,7 @@ juce::String Engine::catalogJson()
             m->setProperty ("description", t == "view.waveform" ? "An oscilloscope: x = time, y = amplitude."
                                          : t == "view.periodogram" ? "x = frequency, y = amplitude."
                                                                    : "x = time, y = frequency, brightness = amplitude, rolling.");
+            if (blurb != nullptr) m->setProperty ("description", juce::String::fromUTF8 (blurb));
             m->setProperty ("viewer", t.fromFirstOccurrenceOf (".", false, false));
             m->setProperty ("params", juce::Array<juce::var>());
             modules.add (juce::var (m));
@@ -1248,7 +1520,7 @@ juce::String Engine::catalogJson()
         const auto* skews = pluginSkews (t);
         const auto& d = reg->descriptor;
         m->setProperty ("name", d.displayName);
-        m->setProperty ("description", d.description);
+        m->setProperty ("description", blurb != nullptr ? juce::String::fromUTF8 (blurb) : d.description);
 
         const auto hiddenIds = juce::StringArray::fromTokens (e.hidden, " ", "");
         juce::Array<juce::var> params;

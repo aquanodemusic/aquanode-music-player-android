@@ -109,6 +109,7 @@ set (AQ_SOURCES
     # distortion
     ${M}/Effects/Distortion/BitcrushModule.cpp
     ${M}/Effects/Distortion/ClipPreserveModule.cpp
+    ${M}/Effects/Distortion/SplineFolderModule.cpp
     ${M}/Effects/Distortion/DriveModule.cpp
     ${M}/Effects/Distortion/NyquistFolderModule.cpp
     ${M}/Effects/Distortion/SRReduceModule.cpp
@@ -120,8 +121,10 @@ set (AQ_SOURCES
     ${M}/Effects/Dynamics/LimiterModule.cpp
     ${M}/Effects/Dynamics/OptoCompModule.cpp
     ${M}/Effects/Dynamics/ThreeBandCompModule.cpp
+    ${M}/Effects/Dynamics/TranceGateModule.cpp
     ${M}/Effects/Exciters/NoiseExciterModule.cpp
     # glitch / grains
+    ${M}/Effects/Glitch/BeatStretcherModule.cpp
     ${M}/Effects/Glitch/ReverserModule.cpp
     ${M}/Effects/Glitch/StutterModule.cpp
     ${M}/Effects/Glitch/TapeStopModule.cpp
@@ -166,8 +169,13 @@ set (AQ_SOURCES
     # filters
     ${M}/Filters/CombsAndPitch/CenterCombModule.cpp
     ${M}/Filters/CombsAndPitch/CombFilterModule.cpp
+    ${M}/Filters/CombsAndPitch/PitchEQModule.cpp
+    ${M}/Filters/EQ/BellEQModule.cpp
     ${M}/Filters/EQ/EqualLoudnessModule.cpp
+    ${M}/Filters/EQ/FilterTableModule.cpp
+    ${M}/Filters/EQ/Graphic7EQModule.cpp
     ${M}/Filters/EQ/ProgramEQModule.cpp
+    ${M}/Filters/EQ/ResonanceSuppressorModule.cpp
     ${M}/Filters/EQ/ShapeEQModules.cpp
     ${M}/Filters/EQ/ShelfEQModule.cpp
     ${M}/Filters/Filters/AquaFilterModule.cpp
@@ -190,6 +198,8 @@ set (ENGINE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/PluginModule.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Granular.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Scrub.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/AppStubs.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Ahead.cpp
     ${PLUGIN_SOURCES}
 )
 

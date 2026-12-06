@@ -4,18 +4,20 @@ Aquanode Music is a local music player for Android with global resampling / vari
 
 Aquanode Music never connects to any online service, it is strictly local. It also does never change any of your files, the effects are always applied live in the audio output only. It can record sound up to three minutes, including all the effect changes you make live while the recorder is on. The recorder is available as an effect you can insert in slot 5 only of the effect slots, as it naturally has to come after all the effects are applied. Some effects may be heavy on your phone's CPU.
 
-Tapping the logo switches between dark and *ink* mode.
+Tapping the logo switches between dark and *ink* mode. The little colour knob beside it turns the whole look round the colour circle (blues, violets, purples, pinks, reds, browns, yellows, greens, cyans); tap it twice for the app's default blue.
 
 <div style="display: flex; gap: 10px;">
-  <img src="img/Effects.jpg" alt="The Effects Page" width="400">
-  <img src="img/Chooser.jpg" alt="Choosable Effects" width="400">
+  <img src="img/Effects.jpg" alt="The Effects Page" width="300">
+  <img src="img/Chooser.jpg" alt="Choosable Effects" width="300">
 </div>
 
 ## The basic controls
 
-Aquanode Music scans your Android device for every .mp3, .flac and .wav in the public folders, from Android's local media index. Hidden folders and `Android/` are skipped. A folder dropdown chooses which folders are shown. When sorted by name, sliding a finger along the alphabet on the right jumps through the list. You can sort your songs by name (the default), by date (the file's own date, newest first), or by most played (every start counts, as does every time a repeating song begins again).
+Aquanode Music scans your Android device for every .mp3, .flac and .wav in the public folders, from Android's local media index. Hidden folders and `Android/` are skipped. A folder dropdown chooses which folders are shown. When sorted by name, sliding a finger along the alphabet on the right jumps through the list, and the round arrow below it sweeps back to the top (it fades away near the top). The playing song shows four bars: what you hear, in four bands from the lows to the highs. Tap them to hide them (and the app stops measuring); tap the empty spot to bring them back. You can sort your songs by name (the default), by date (the file's own date, newest first), or by most played (every start counts, as does every time a repeating song begins again).
 
 A play pill in the bottom of the app shows a song's cover, name and play mode (repeat this song / next / random) and shows the usual previous, play/pause and next buttons. Drag the playhead anywhere and the song goes there when you let go.
+
+**Auto Turn Off** (top right, on by default): Android may pause the music when something else wants to play (a video, another app, a call). Switched off, Aquanode Music doesn't take audio focus at all, so nothing can turn it off but you: it plays on alongside the other sound. Switching it back on while the music plays pauses Aquanode Music, and whatever else is playing goes on. Hold a finger on it for 2 seconds for a reminder of what it does. Unplugging headphones (a headphone jack or USB-C) pauses it in either mode.
 
 The app keeps playing with the screen off. The lock screen and on Samsung Phones the Now Bar get their controls through a Media3 media session.
 
@@ -25,22 +27,23 @@ The effects tab of Aquanode Music shows, from top to bottom, in the order the so
 
 - **Resample**: the song is read faster or slower, resampling always changes pitch and tempo together, i.e. the sample rate changes. It can change either *Freely* (0.5x–2x) or by *Semitones* (±12).
 - **Loop Interval**: Set where any song starts and ends to play as percentage of any song. Inside the interval, the song goes round gaplessly. Outside it, it plays on as usual until it hits a loop point again, and then follows this cycle in the next (play of your) song. The seek bar shows the outside parts in green.
-- **Scratch**: A FFT / phase vocoder stretching algorithm. With it on, touching the playhead makes the song glide after the finger, a moment behind it and faster the further it has to go. The song is heard at its own pitch (with the Resample's changes on top) at any speed, backwards too, through a phase vocoder. Where it has caught up, it holds still as a spectral freeze. Let go and the scrub ends at once. It has two modes, *Coarse*, where the dragging range is the whole song, with an Inertia knob (off by default) that gives the glide a top speed, for slow, smooth movements, and *Fine*, where the bar is 0.1 to 10 seconds (the Bar Span knob) from where the finger lands. It and the Granulator are never on together, since both move the playhead in completely different manners.
+- **Scratch**: A FFT / phase vocoder stretching algorithm. With it on, touching the playhead makes the song glide after the finger, a moment behind it and faster the further it has to go. The song is heard at its own pitch (with the Resample's changes on top) at any speed, backwards too, through a phase vocoder. Where it has caught up, it holds still as a spectral freeze. Let go and the scrub ends at once. It has two modes, *Coarse*, where the dragging range is the whole song, with an Inertia knob (off by default) that gives the glide a top speed, from 32x down to 0.05x, for slow, smooth movements, and *Fine*, where the bar is 0.1 to 10 seconds (the Bar Span knob) from where the finger lands. In both, Smooth (0 to 2 s) blends a stretch of the song that long around the playhead into what is heard, so a held freeze is the sound of that stretch instead of one 85 ms snapshot. It and the Granulator are never on together, since both move the playhead in completely different manners.
 - **Granulator**: More short grains of the song form around the playhead. Your options are Grain Size, Density, Spray, Scan (0 % freezes the song), Pitch, Pitch Spread, Stereo, Reverse and Mix.
-- **Five slots** of various effects, all are from the modules of my [Aquanode Modular synthesizer repository](https://github.com/aquanodemusic/aquanode-modular). Each slot can be bypasses, moved around, can be switched to a parallel mode instead of in series, and can of course be unloaded again. Knob pages are built from each module's own descriptor, and there is a Tempo setting for synced effects. Spectral modules get a drawable curve, the Spectral Pitch Quantizer and the Sine Filterbank Retuner get their 12 x 12 note (pitch class) matrices. The slots can also hold:
+- **Five slots** of various effects, all are from the modules of my [Aquanode Modular synthesizer repository](https://github.com/aquanodemusic/aquanode-modular). Each slot can be bypassed (the power symbol), unloaded (the x beside it), moved around, can be switched to a parallel mode instead of in series, and can of course be unloaded again. Knob pages are built from each module's own descriptor, and there is a Tempo setting for synced effects. Spectral modules get a drawable curve, the graphic EQs their draggable dots, Trance Gate its steps (as many as its Rate fits in a bar, dotted ones over three bars; in Connect mode, steps slid across become one long gate), Pitch Lock Filter its keys, Beat Stretcher its Time and Volume curves and Spline Folder its fold, the Spectral Pitch Quantizer and the Sine Filterbank Retuner get their 12 x 12 note (pitch class) matrices. The slots can also hold:
   - Nine whole Aquanode Modular plugins, engines unchanged: Bandpass Modulator, Phorest, TapElectric, Vocode, AutoMorphEQ, 83ChorusVerb, AlphaBetaFX, Granulate FX and Resonate.
   - The Vocoder, vocoding the song with itself.
   - Reroute Send / Return: a feedback loop across slots. Be careful, this can get very loud.
   - Automation Lanes (slot 1 only): each lane drives a knob of slots 2–5. "Fill slots 2 to 5 with random effects" uses Aquanode Modular's own pool.
   - Record (slot 5 only): records whatever sound arrives for up to 3 minutes. Each take becomes a new file (Music/AquanodeMusic/output1.flac, output2.flac, ...), written pending and published through the apps internal "media store", so nothing is ever overwritten.
   - Viewers: Waveform, Periodogram, plain or reassigned (sharp spikes), drawn as lines or smooth and Spectrogram, reassigned or plain, with Low / High frequency, a resolution from Fast to Finest, and Speed.
+  - Both the Periodogram and the Spectrogram have a *Piano* view: the 88 keys along the bottom and only the tones heard above them, each where its pitch lies (between two keys when it is between them), as a line as tall as it is loud (Periodogram) or a rising trace as bright as it is loud (Spectrogram); the keys that sound light up. Every spectral peak whose neighbouring bins agree on its reassigned frequency is one tone; noise is left out. The lowest octaves are measured with the longest windows (A0 and A#0 lie 1.6 Hz apart), each octave up with a shorter one. A range slider sets the keys shown, from anywhere to anywhere, and Smoothing (also in the plain Periodogram) gives the spikes some inertia instead of following every frame. The piano Spectrogram's *Notes ahead* reads the whole song once more in the background and draws it the other way round: what is still to come falls down onto the keys and reaches them as it sounds (Ahead: how many seconds are shown above them). Meanwhile the effects, Loop Interval, Scratch and Granulator are paused and the Resample is held, so what is drawn is exactly what is heard; turned off, everything is as it was. The Spectrograms move by the clock (Speed x 60 rows a second), not by the screen's frame rate.
 - Aquanode Modular's SafetyLimiter sits at the very end and does nothing below 0.95, and is set smoothly so you won't notice it under normal conditions. The recorder has its own limiter build in.
 
 **Should something go wrong in the app**: After a crash, the next start shows what happened. Android's own crash log, the app's last steps, and problems it caught and survived can be copied from there. A recording cut short can be saved from that same report.
 
 # Effects
 
-Next to the Resample, Loop Interval, Scratch and Granulator, there are these effects to choose from:
+Next to the Resample, Loop Interval, Scratch and Granulator, there are these effects to choose from (some, like the Center Comb, can get very loud so they need careful tweaking):
 
 | Effect | Group | What it does |
 | :--- | :--- | :--- |
@@ -55,11 +58,14 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Clip Drive | Lo-fi & Drive | Hard clipper that keeps the detail |
 | Clip Preserve | Lo-fi & Drive | Folds or wraps peaks back instead of clipping |
 | Noise Exciter | Lo-fi & Drive | Band-passed noise following the sound |
+| Spline Folder | Lo-fi & Drive | Wavefolder whose fold you draw |
 | Lowpass | Filters & EQ | Clean 12/24 dB lowpass |
 | Highpass | Filters & EQ | Clean 12/24 dB highpass |
 | Bandpass | Filters & EQ | One band through, narrow to wide |
 | Notch | Filters & EQ | Cuts out a narrow band |
 | Bell | Filters & EQ | One peaking EQ band |
+| Graphic 7 EQ | Filters & EQ | Graphic EQ with 7 filters to drag |
+| 3-Bell EQ | Filters & EQ | Graphic EQ with 3 bells to drag |
 | Ladder Filter | Filters & EQ | 4-pole ladder with drive and resonance |
 | Warm Ladder | Filters & EQ | Saturating 24 dB polysynth-style lowpass |
 | Multimode Drive Filter | Filters & EQ | AquaFilter's driven ladder and SVF |
@@ -75,6 +81,9 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Ripple EQ | Filters & EQ | Wave-shaped EQ ripples |
 | FM Filter | Filters & EQ | An FM spectrum as the filter curve |
 | Equal Loudness | Filters & EQ | Fletcher-Munson loudness compensation |
+| Resonance Suppressor | Filters & EQ | Finds and cuts ringing resonances |
+| Filter Table EQ | Filters & EQ | Position glides through eight EQ curves |
+| Pitch Lock Filter | Filters & EQ | Dampens every note outside the chosen keys |
 | Chorus | Modulation | Classic stereo chorus |
 | AquaChorus | Modulation | Liquid chorus / flanger |
 | Ensemble | Modulation | Vintage polysynth chorus and ensemble |
@@ -119,6 +128,8 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Stutter | Texture & Glitch | Repeats a caught slice |
 | Tape Stop | Texture & Glitch | Tape slowing to a halt |
 | Beat Repeat | Texture & Glitch | Random stutters on the beat |
+| Beat Stretcher | Texture & Glitch | Half speed, tape stop, stutter over a bar |
+| Trance Gate | Texture & Glitch | Step gate in tempo, up to 32 steps |
 | Vocoder | Texture & Glitch | The song vocoding itself |
 | Bandpass Modulator | Plugins | A band stepping in time, with drive and echo |
 | Phorest | Plugins | Deep phaser, up to 48 stages |
@@ -169,4 +180,4 @@ Without `keystore.properties`, debug builds use Android's debug key and release 
 
 ## Licence
 
-GNU AGPL v3 (see `LICENSE`), as Aquanode Modular, whose modules, Rubber Band and JUCE.
+GNU AGPL v3 (see `LICENSE`), as Aquanode Modular, whose modules, Rubber Band and JUCE are too.

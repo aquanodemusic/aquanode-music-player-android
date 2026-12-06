@@ -5,6 +5,7 @@ namespace aqm
 
 void LiveScrub::prepare (double outputRate)
 {
+    rate = outputRate;
     order = outputRate > 60000.0 ? 13 : 12;
     size = 1 << order;
     hop = size / 4;
@@ -19,6 +20,9 @@ void LiveScrub::prepare (double outputRate)
         ola[c].assign ((size_t) size, 0.0f);
         ready[c].assign ((size_t) hop, 0.0f);
         synPhase[c].assign ((size_t) size / 2 + 1, 0.0f);
+        avgPow[c].assign ((size_t) size / 2 + 1, 0.0f);
+        x[0][c].assign ((size_t) size, {});
+        x[1][c].assign ((size_t) size, {});
     }
     spec.assign ((size_t) size, {});
     fa.assign ((size_t) size, {});
@@ -58,6 +62,30 @@ void LiveScrub::channel (int c)
         const float dphi = std::arg (fb[(size_t) k]) - phA[(size_t) k] - expected;
         adv[(size_t) k] = expected + wrapPi (dphi);
     }
+
+    // Smooth: the magnitudes are those of the slice - this frame and two from elsewhere in it, their
+    // power averaged, then followed over about half the slice
+    if (smoothing)
+    {
+        const float k = (float) (1.0 - std::exp (-(double) hop / juce::jmax (1.0, 0.5 * smooth * rate)));
+        fft->perform (x[0][c].data(), fb.data(), false);   // (fb is free again: adv is worked out)
+        fft->perform (x[1][c].data(), spec.data(), false);  // (spec too, until the new frame is built)
+        auto& acc = avgPow[c];
+        const bool fresh = first || ! smoothedBefore[c];   // (switched on mid-scrub: starts from here)
+        smoothedBefore[c] = true;
+        maxMag = 0.0f;
+        for (int kk = 0; kk < bins; ++kk)
+        {
+            const float m = mag[(size_t) kk];
+            const float pw = (m * m + std::norm (fb[(size_t) kk]) + std::norm (spec[(size_t) kk])) / 3.0f;
+            auto& a2 = acc[(size_t) kk];
+            a2 = fresh ? pw : a2 + k * (pw - a2);
+            mag[(size_t) kk] = std::sqrt (a2);
+            maxMag = juce::jmax (maxMag, mag[(size_t) kk]);
+        }
+    }
+    else
+        smoothedBefore[c] = false;
 
     auto& ph = synPhase[c];
     if (first)

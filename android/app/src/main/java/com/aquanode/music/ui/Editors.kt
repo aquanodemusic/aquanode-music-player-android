@@ -159,7 +159,7 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
             drawPath(fill, p.accent.copy(alpha = 0.16f))
             drawPath(path, p.accent, style = Stroke(width = 2.5.dp.toPx()))
         }
-        Text("Draw with a finger. Double-tap to start over.", color = p.textDim, fontSize = 11.sp,
+        Text("Draw with a finger. Tap twice to start over.", color = p.textDim, fontSize = 11.sp,
             modifier = Modifier.padding(top = 4.dp, start = 4.dp))
     }
 }
@@ -244,7 +244,7 @@ fun SpqMatrix(fx: FxChain, slot: Int, s: SlotState) {
             onSet = { c, r -> s.module.param("map$c")?.let { fx.setParam(slot, it, r.toFloat()) } },
             onToggleDelete = { c -> s.module.param("del$c")?.let { fx.setParam(slot, it, if (s.value("del$c") > 0.5f) 0f else 1f) } },
         )
-        Text("Tap a cell to send that note there. Double-tap a column to delete its pitch class (again to bring it back).",
+        Text("Tap a cell to send that note there. Tap a column twice to delete its pitch class (again to bring it back).",
             color = p.textDim, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
     }
 }
@@ -268,11 +268,11 @@ fun SineMatrix(fx: FxChain, slot: Int, s: SlotState) {
 
 // ---- the viewer modules ---------------------------------------------------------------------------
 @Composable
-fun Viewer(slot: Int, kind: String, active: Boolean) {
+fun Viewer(fx: FxChain, slot: Int, kind: String, active: Boolean) {
     when (kind) {
         "waveform" -> WaveformView(slot, active)
         "periodogram" -> PeriodogramView(slot, active)
-        else -> SpectrogramView(slot, active)
+        else -> SpectrogramView(fx, slot, active)
     }
 }
 
@@ -329,7 +329,7 @@ private fun WaveformView(slot: Int, active: Boolean) {
 }
 
 /** a viewer's own settings, kept per slot between launches */
-private class ViewerPrefs(context: android.content.Context, val slot: Int) {
+internal class ViewerPrefs(context: android.content.Context, val slot: Int) {
     private val prefs = context.getSharedPreferences("viewers", android.content.Context.MODE_PRIVATE)
     fun bool(key: String, def: Boolean) = prefs.getBoolean("$slot.$key", def)
     fun float(key: String, def: Float) = prefs.getFloat("$slot.$key", def)
@@ -340,7 +340,7 @@ private class ViewerPrefs(context: android.content.Context, val slot: Int) {
 }
 
 @Composable
-private fun rememberViewerPrefs(slot: Int): ViewerPrefs {
+internal fun rememberViewerPrefs(slot: Int): ViewerPrefs {
     val context = androidx.compose.ui.platform.LocalContext.current
     return remember(slot) { ViewerPrefs(context, slot) }
 }
@@ -356,25 +356,59 @@ private fun smoothPath(xs: FloatArray, ys: FloatArray, n: Int, path: Path) {
     path.lineTo(xs[n - 1], ys[n - 1])
 }
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+/** Spectrum or Piano (the 88 keys), for the Periodogram and the Spectrogram */
+@Composable
+private fun ViewModeSwitch(piano: Boolean, onPiano: (Boolean) -> Unit) =
+    Segmented(listOf("Spectrum", "Piano"), if (piano) 1 else 0, { onPiano(it == 1) })
+
 @Composable
 private fun PeriodogramView(slot: Int, active: Boolean) {
+    val prefs = rememberViewerPrefs(slot)
+    var piano by remember { mutableStateOf(prefs.bool("piano", false)) }
+    val switch: @Composable () -> Unit = { ViewModeSwitch(piano) { piano = it; prefs.put("piano", it) } }
+    if (piano) PianoPeriodogram(slot, active, prefs, switch) else ClassicPeriodogram(slot, active, prefs, switch)
+}
+
+@Composable
+private fun SpectrogramView(fx: FxChain, slot: Int, active: Boolean) {
+    val prefs = rememberViewerPrefs(slot)
+    var piano by remember { mutableStateOf(prefs.bool("piano", false)) }
+    val switch: @Composable () -> Unit = {
+        ViewModeSwitch(piano) {
+            piano = it; prefs.put("piano", it)
+            if (!it && fx.lookaheadSlot == slot) fx.setLookahead(false)   // (notes ahead belong to the piano view)
+        }
+    }
+    if (piano) PianoSpectrogram(fx, slot, active, prefs, switch) else ClassicSpectrogram(slot, active, prefs, switch)
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun ClassicPeriodogram(slot: Int, active: Boolean, prefs: ViewerPrefs, modeSwitch: @Composable () -> Unit) {
     val p = LocalPalette.current
     val tm = rememberTextMeasurer()
-    val prefs = rememberViewerPrefs(slot)
     var reassign by remember { mutableStateOf(prefs.bool("reassign", false)) }
     var smooth by remember { mutableStateOf(prefs.bool("smooth", false)) }
+    var smoothing by remember { mutableStateOf(prefs.float("smoothing", 0f).coerceIn(0f, 1f)) }
     val points = 256
     val shown = remember { FloatArray(points) { -120f } }
     var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(active, reassign, smooth) {
+    LaunchedEffect(active, reassign, smooth, smoothing) {
         val fresh = FloatArray(points)
+        val pow = FloatArray(points)
+        val sm = FloatArray(points)
         shown.fill(-120f)
         val flags = (if (reassign) 1 else 0) or (if (smooth) 2 else 0)
+        var last = 0L
         while (isActive && active) {
-            withFrameNanos { }
-            if (NativeEngine.viewerSpectrum(slot, 1, fresh, points, 20.0, 0.0, 13, flags, 1) == points)
-                for (i in 0 until points) shown[i] = max(fresh[i], shown[i] - 1.2f)
+            val t = withFrameNanos { it }
+            val dt = if (last == 0L) 1f / 60f else ((t - last) / 1e9f).coerceIn(0.001f, 0.2f)
+            last = t
+            if (NativeEngine.viewerSpectrum(slot, 1, fresh, points, 20.0, 0.0, 13, flags, 1) == points) {
+                // Smoothing: the curve follows what is heard over that long; what was falls back at 72 dB a second
+                smoothDb(fresh, pow, sm, points, smoothing, dt)
+                for (i in 0 until points) shown[i] = max(sm[i], shown[i] - 72f * dt)
+            }
             tick++
         }
     }
@@ -411,20 +445,21 @@ private fun PeriodogramView(slot: Int, active: Boolean) {
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
         ) {
+            modeSwitch()
             Segmented(listOf("Plain", "Reassigned"), if (reassign) 1 else 0, { reassign = it == 1; prefs.put("reassign", reassign) })
             Segmented(listOf("Lines", "Smooth"), if (smooth) 1 else 0, { smooth = it == 1; prefs.put("smooth", smooth) })
         }
+        SmoothingKnob(smoothing) { smoothing = it; prefs.put("smoothing", it) }
     }
 }
 
-private val SPECTRO_QUALITY = listOf("Fast" to 10, "Balanced" to 11, "Detailed" to 12, "Finest" to 13)
+internal val SPECTRO_QUALITY = listOf("Fast" to 10, "Balanced" to 11, "Detailed" to 12, "Finest" to 13)
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun SpectrogramView(slot: Int, active: Boolean) {
+private fun ClassicSpectrogram(slot: Int, active: Boolean, prefs: ViewerPrefs, modeSwitch: @Composable () -> Unit) {
     val p = LocalPalette.current
     val tm = rememberTextMeasurer()
-    val prefs = rememberViewerPrefs(slot)
     val w = 320; val h = 256
     val bmp = remember { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }
     val px = remember { IntArray(w * h) }
@@ -435,9 +470,8 @@ private fun SpectrogramView(slot: Int, active: Boolean) {
     var speed by remember { mutableStateOf(prefs.float("speed", 1f).coerceIn(0.25f, 4f)) }
     var quality by remember { mutableIntStateOf(prefs.int("quality", 2).coerceIn(0, SPECTRO_QUALITY.size - 1)) }
     val top = maxOf(hiHz, loHz * 2f).coerceAtMost(nyq.toFloat())
-    val ramp = remember(p.ink) {
-        val stops = if (p.ink) listOf(Ink.paper, Ink.faint, Ink.wash, Ink.blue, Ink.deep)
-                    else listOf(Color(0xFF07070A), Color(0xFF0B2A5C), Color(0xFF1E7BD8), Color(0xFF3CC4FF), Color(0xFFE8FBFF))
+    val ramp = remember(p.spectro) {
+        val stops = p.spectro
         IntArray(256) { i ->
             val t = i / 255f * (stops.size - 1)
             val k = t.toInt().coerceAtMost(stops.size - 2)
@@ -451,13 +485,18 @@ private fun SpectrogramView(slot: Int, active: Boolean) {
         val maxCols = 8
         val cols = FloatArray(h * maxCols)
         var due = 0f
+        var last = 0L
         while (isActive && active) {
-            withFrameNanos { }
-            // Speed: columns a frame (below 1: one every few frames)
-            due += speed
+            val t = withFrameNanos { it }
+            val dt = if (last == 0L) 1f / 60f else ((t - last) / 1e9f).coerceIn(0.001f, 0.2f)
+            last = t
+            // Speed: 60 columns a second at 1x - by the clock, not by the screen's frames (a phone draws at
+            // 120 Hz while touched and slower when left alone, which made the picture slow down)
+            due += speed * 60f * dt
             val k = due.toInt().coerceAtMost(maxCols)
             if (k >= 1) {
                 due -= k
+                if (due > maxCols) due = 0f
                 val got = NativeEngine.viewerSpectrum(slot, 2, cols, h, loHz.toDouble(), top.toDouble(),
                     SPECTRO_QUALITY[quality].second, if (reassign) 1 else 0, k)
                 val n = got / h
@@ -498,6 +537,7 @@ private fun SpectrogramView(slot: Int, active: Boolean) {
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
         ) {
+            modeSwitch()
             Segmented(listOf("Reassigned", "Plain"), if (reassign) 0 else 1, { reassign = it == 0; prefs.put("reassign", reassign) })
             Segmented(SPECTRO_QUALITY.map { it.first }, quality, { quality = it; prefs.put("quality", it) })
         }

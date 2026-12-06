@@ -109,6 +109,7 @@ FN (void, scratchMove) (JNIEnv*, jclass, jdouble seconds) { engine->scratchMove 
 FN (void, scratchEnd) (JNIEnv*, jclass) { engine->scratchEnd(); }
 FN (jboolean, isScratching) (JNIEnv*, jclass) { return engine->isScratching(); }
 FN (void, setScratchInertia) (JNIEnv*, jclass, jfloat amount) { engine->setScratchInertia (amount); }
+FN (void, setScratchSmooth) (JNIEnv*, jclass, jfloat seconds) { engine->setScratchSmooth (seconds); }
 
 FN (void, setLaneTarget) (JNIEnv*, jclass, jint lane, jint slot, jint param, jfloat depth) { engine->setLaneTarget (lane, slot, param, depth); }
 FN (void, rollLane) (JNIEnv*, jclass, jint slot, jint lane) { engine->rollLane (slot, lane); }
@@ -131,4 +132,29 @@ FN (void, setGranular) (JNIEnv*, jclass, jboolean on, jfloat size, jfloat densit
                         jfloat pitchSpread, jfloat stereo, jfloat reverse, jfloat mix)
 {
     engine->setGranular (on, size, density, spray, scan, pitch, pitchSpread, stereo, reverse, mix);
+}
+
+// the piano Spectrogram's notes ahead
+FN (void, setAhead) (JNIEnv*, jclass, jboolean on) { if (engine != nullptr) engine->setAhead (on); }
+FN (jfloat, aheadProgress) (JNIEnv*, jclass) { return engine != nullptr ? engine->aheadProgress() : 0.0f; }
+FN (jint, aheadRows) (JNIEnv* env, jclass, jfloatArray out, jint points, jdouble keyLo, jdouble keyHi, jint order,
+                      jdouble t0, jdouble dt, jint count, jdouble speed)
+{
+    if (engine == nullptr || out == nullptr || points <= 0) return 0;
+    count = juce::jlimit (0, (int) (env->GetArrayLength (out) / points), (int) count);
+    if (count <= 0) return 0;
+    std::vector<float> tmp ((size_t) points * (size_t) count);
+    engine->aheadRows (tmp.data(), points, keyLo, keyHi, order, t0, dt, count, speed);
+    env->SetFloatArrayRegion (out, 0, points * count, tmp.data());
+    return count;
+}
+
+// the playing song's bars: on only while they are shown; four band levels in dB (false: off)
+FN (void, setMeter) (JNIEnv*, jclass, jboolean on) { if (engine != nullptr) engine->setMeterOn (on); }
+FN (jboolean, meterBands) (JNIEnv* env, jclass, jfloatArray out)
+{
+    float v[4];
+    if (engine == nullptr || out == nullptr || env->GetArrayLength (out) < 4 || ! engine->meterBands (v)) return false;
+    env->SetFloatArrayRegion (out, 0, 4, v);
+    return true;
 }
