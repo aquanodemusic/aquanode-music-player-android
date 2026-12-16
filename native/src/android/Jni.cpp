@@ -136,6 +136,7 @@ FN (void, setGranular) (JNIEnv*, jclass, jboolean on, jfloat size, jfloat densit
 
 // the piano Spectrogram's notes ahead
 FN (void, setAhead) (JNIEnv*, jclass, jboolean on) { if (engine != nullptr) engine->setAhead (on); }
+FN (void, setQuickMp3) (JNIEnv*, jclass, jboolean on) { if (engine != nullptr) engine->setQuickMp3 (on); }
 FN (jfloat, aheadProgress) (JNIEnv*, jclass) { return engine != nullptr ? engine->aheadProgress() : 0.0f; }
 FN (jint, aheadRows) (JNIEnv* env, jclass, jfloatArray out, jint points, jdouble keyLo, jdouble keyHi, jint order,
                       jdouble t0, jdouble dt, jint count, jdouble speed)

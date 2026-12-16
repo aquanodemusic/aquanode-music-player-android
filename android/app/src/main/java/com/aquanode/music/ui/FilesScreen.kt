@@ -30,7 +30,9 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -91,6 +93,8 @@ fun FilesScreen(
     folders: List<String>,
     shownFolders: Set<String>,
     bottomPadding: Int,
+    onFlushRecent: () -> Unit = {},
+    onReloadRecent: () -> Unit = {},
 ) {
     val p = LocalPalette.current
     Column(
@@ -108,10 +112,29 @@ fun FilesScreen(
             Spacer(Modifier.width(6.dp))
             FolderSelector(folders, shownFolders, onFolders)
             Spacer(Modifier.weight(1f))
-            Text(
-                "${tracks.size} ${if (tracks.size == 1) "song" else "songs"}",
-                color = p.textDim, fontSize = 13.sp,
-            )
+            if (sort == SortMode.RECENT) {
+                // the list in its order as it is now; Flush forgets the list (never a song itself)
+                IconButton(onClick = onReloadRecent, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Refresh, "Reload the list", tint = p.textDim, modifier = Modifier.size(22.dp))
+                }
+                Spacer(Modifier.width(2.dp))
+                // (a pill with narrow margins, so the word always fits beside the folders)
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .border(1.dp, p.cardLine, RoundedCornerShape(50))
+                        .clickable(onClick = onFlushRecent)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Flush", color = p.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+                }
+            }
+            else
+                Text(
+                    "${tracks.size} ${if (tracks.size == 1) "song" else "songs"}",
+                    color = p.textDim, fontSize = 13.sp,
+                )
         }
 
         when {
@@ -121,7 +144,8 @@ fun FilesScreen(
             )
             !scanned -> Message("Looking for music…", null, null)
             tracks.isEmpty() -> Message(
-                if (shownFolders.isEmpty()) "No .mp3, .flac or .wav files were found on this phone."
+                if (sort == SortMode.RECENT) "No songs played yet."
+                else if (shownFolders.isEmpty()) "No .mp3, .flac or .wav files were found on this phone."
                 else "No songs in the chosen folders.", null, null,
             )
             else -> TrackList(onPlay, tracks, current, isPlaying, sort, bottomPadding)
@@ -156,7 +180,7 @@ private fun SortSelector(sort: SortMode, onSort: (SortMode) -> Unit) {
         ) {
             Icon(Icons.AutoMirrored.Filled.Sort, "Sort", tint = p.textDim, modifier = Modifier.size(22.dp))
             Spacer(Modifier.width(8.dp))
-            Text(sort.label, color = p.text, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            Text(sort.short, color = p.text, fontSize = 16.sp, fontWeight = FontWeight.Medium,
                 fontFamily = p.titleFamily, fontStyle = p.titleStyle)
         }
         DropdownMenu(open, onDismissRequest = { open = false }) {

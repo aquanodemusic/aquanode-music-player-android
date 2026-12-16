@@ -71,17 +71,27 @@ private fun DrawScope.freqGrid(p: AqPalette, tm: TextMeasurer, nyq: Double, labe
 
 // ---- the drawn curve of the spectral modules (64 points on a log-frequency axis) ---------------------
 @Composable
-fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
+fun CurveEditor(fx: FxChain, slot: Int, s: SlotState, flow: Int = -1) {
+    val count = if (flow >= 0) 128 else 64
+    val prefix = if (flow >= 0) "draw${flow}_" else "c"
+    val lastPoint = (count - 1).toFloat()
     val p = LocalPalette.current
     val tm = rememberTextMeasurer()
     val m = s.module
-    var points by remember(slot, m.typeId) { mutableStateOf(List(64) { s.value("c$it") }) }
+    var points by remember(slot, m.typeId, flow) { mutableStateOf(List(count) { s.value("$prefix$it") }) }
     var dragging by remember { mutableStateOf(false) }
-    LaunchedEffect(s.values) { if (!dragging) points = List(64) { s.value("c$it") } }
+    LaunchedEffect(s.values, flow) { if (!dragging) points = List(count) { s.value("$prefix$it") } }
     val slotNow by rememberUpdatedState(slot)
     val nyq = remember { nyquist() }
 
     val (top, mid, bottom) = when (m.typeId) {
+        "plugin.spectralcompress" -> Triple("0 dB", "−45 dB", "−100 dB")
+        "plugin.floweq" -> when (flow % 3) {
+            0 -> Triple("20 kHz", "Flat uses the frequency knob", "20 Hz")
+            1 -> Triple("+24 dB", "0 dB", "−24 dB")
+            else -> Triple("Q × 4", "Q × 1", "Q × 0.25")
+        }
+        "plugin.spectralstereoize" -> Triple("twice as wide", "as it is", "mono")
         "fx.specfilter" -> Triple("+12 dB", "0 dB", "cut")
         "fx.specgate" -> Triple("gate more", "", "gate less")
         "fx.specenhance" -> Triple("target up", "", "target down")
@@ -91,8 +101,8 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
 
     fun paint(a: Offset, b: Offset, w: Float, h: Float) {
         val list = points.toMutableList()
-        val ia = (a.x / w * 63f).coerceIn(0f, 63f)
-        val ib = (b.x / w * 63f).coerceIn(0f, 63f)
+        val ia = (a.x / w * lastPoint).coerceIn(0f, lastPoint)
+        val ib = (b.x / w * lastPoint).coerceIn(0f, lastPoint)
         val va = (1f - a.y / h).coerceIn(0f, 1f)
         val vb = (1f - b.y / h).coerceIn(0f, 1f)
         val lo = minOf(ia, ib).safeRound()
@@ -101,12 +111,12 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
             val t = if (hi == lo) 1f else ((i - ia) / (ib - ia)).coerceIn(0f, 1f)
             val v = if (ib == ia) vb else va + (vb - va) * t
             list[i] = v
-            NativeEngine.setParam(slotNow, "c$i", v)
+            NativeEngine.setParam(slotNow, "$prefix$i", v)
         }
         points = list
     }
 
-    fun commit() = fx.setParams(slotNow, points.mapIndexed { i, v -> "c$i" to v })
+    fun commit() = fx.setParams(slotNow, points.mapIndexed { i, v -> "$prefix$i" to v })
 
     Column {
         Canvas(
@@ -115,10 +125,10 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
                 .height(170.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(p.placeholder.copy(alpha = 0.7f))
-                .pointerInput(slot, m.typeId) {
+                .pointerInput(slot, m.typeId, flow) {
                     detectTapGestures(
                         onDoubleTap = {
-                            points = List(64) { m.curveDefault }
+                            points = List(count) { m.curveDefault }
                             commit()
                         },
                         onTap = { pos ->
@@ -126,7 +136,7 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
                         },
                     )
                 }
-                .pointerInput(slot, m.typeId) {
+                .pointerInput(slot, m.typeId, flow) {
                     var last = Offset.Zero
                     detectDragGestures(
                         onDragStart = { pos -> dragging = true; last = pos; paint(pos, pos, size.width.toFloat(), size.height.toFloat()) },
@@ -139,7 +149,11 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
                     }
                 }
         ) {
-            freqGrid(p, tm, nyq)
+            if (flow < 0) freqGrid(p, tm, nyq)
+            else for (tick in 1..7) {
+                val x = tick * size.width / 8f
+                drawLine(p.textDim.copy(alpha = 0.18f), Offset(x, 0f), Offset(x, size.height))
+            }
             // the default (unity for the filter) as a dashed line
             val dy = (1f - m.curveDefault) * size.height
             drawLine(p.textDim.copy(alpha = 0.45f), Offset(0f, dy), Offset(size.width, dy), 1.5f,
@@ -151,7 +165,7 @@ fun CurveEditor(fx: FxChain, slot: Int, s: SlotState) {
             val path = Path()
             val fill = Path()
             points.forEachIndexed { i, v ->
-                val x = i / 63f * size.width
+                val x = i / lastPoint * size.width
                 val y = (1f - v) * size.height
                 if (i == 0) { path.moveTo(x, y); fill.moveTo(x, size.height); fill.lineTo(x, y) } else { path.lineTo(x, y); fill.lineTo(x, y) }
             }

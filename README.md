@@ -4,7 +4,7 @@ Aquanode Music is a local music player for Android with global resampling / vari
 
 Aquanode Music never connects to any online service, it is strictly local. It also does never change any of your files, the effects are always applied live in the audio output only. It can record sound up to three minutes, including all the effect changes you make live while the recorder is on. The recorder is available as an effect you can insert in slot 5 only of the effect slots, as it naturally has to come after all the effects are applied. Some effects may be heavy on your phone's CPU.
 
-Tapping the logo switches between dark and *ink* mode. The little colour knob beside it turns the whole look round the colour circle (blues, violets, purples, pinks, reds, browns, yellows, greens, cyans); tap it twice for the app's default blue.
+Tapping the logo switches between dark and *ink* mode. The little colour knob beside it turns the whole look round the colour circle (blues, violets, purples, pinks, reds, browns, yellows, greens, cyans), tap it twice for the app's default blue.
 
 <div style="display: flex; gap: 10px;">
   <img src="img/Effects.jpg" alt="The Effects Page" width="300">
@@ -30,7 +30,7 @@ The effects tab of Aquanode Music shows, from top to bottom, in the order the so
 - **Scratch**: A FFT / phase vocoder stretching algorithm. With it on, touching the playhead makes the song glide after the finger, a moment behind it and faster the further it has to go. The song is heard at its own pitch (with the Resample's changes on top) at any speed, backwards too, through a phase vocoder. Where it has caught up, it holds still as a spectral freeze. Let go and the scrub ends at once. It has two modes, *Coarse*, where the dragging range is the whole song, with an Inertia knob (off by default) that gives the glide a top speed, from 32x down to 0.05x, for slow, smooth movements, and *Fine*, where the bar is 0.1 to 10 seconds (the Bar Span knob) from where the finger lands. In both, Smooth (0 to 2 s) blends a stretch of the song that long around the playhead into what is heard, so a held freeze is the sound of that stretch instead of one 85 ms snapshot. It and the Granulator are never on together, since both move the playhead in completely different manners.
 - **Granulator**: More short grains of the song form around the playhead. Your options are Grain Size, Density, Spray, Scan (0 % freezes the song), Pitch, Pitch Spread, Stereo, Reverse and Mix.
 - **Five slots** of various effects, all are from the modules of my [Aquanode Modular synthesizer repository](https://github.com/aquanodemusic/aquanode-modular). Each slot can be bypassed (the power symbol), unloaded (the x beside it), moved around, can be switched to a parallel mode instead of in series, and can of course be unloaded again. Knob pages are built from each module's own descriptor, and there is a Tempo setting for synced effects. Spectral modules get a drawable curve, the graphic EQs their draggable dots, Trance Gate its steps (as many as its Rate fits in a bar, dotted ones over three bars; in Connect mode, steps slid across become one long gate), Pitch Lock Filter its keys, Beat Stretcher its Time and Volume curves and Spline Folder its fold, the Spectral Pitch Quantizer and the Sine Filterbank Retuner get their 12 x 12 note (pitch class) matrices. The slots can also hold:
-  - Nine whole Aquanode Modular plugins, engines unchanged: Bandpass Modulator, Phorest, TapElectric, Vocode, AutoMorphEQ, 83ChorusVerb, AlphaBetaFX, Granulate FX and Resonate.
+  - Twelve effects from my Aquanode Modular plugin from another repository, including Bandpass Modulator, Phorest, TapElectric, Vocode, AutoMorphEQ, 83ChorusVerb, AlphaBetaFX, Granulate FX, Resonate, FlowEQ, Spectral Stereoize and SpectralCompress.
   - The Vocoder, vocoding the song with itself.
   - Reroute Send / Return: a feedback loop across slots. Be careful, this can get very loud.
   - Automation Lanes (slot 1 only): each lane drives a knob of slots 2–5. "Fill slots 2 to 5 with random effects" uses Aquanode Modular's own pool.
@@ -84,6 +84,8 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Resonance Suppressor | Filters & EQ | Finds and cuts ringing resonances |
 | Filter Table EQ | Filters & EQ | Position glides through eight EQ curves |
 | Pitch Lock Filter | Filters & EQ | Dampens every note outside the chosen keys |
+| FlowEQ | Filters & EQ | Animate three EQ bells with nine drawable loops |
+| Comb Filter Stereo | Filters & EQ | Up to 16 tuned stereo combs with chords and freeze |
 | Chorus | Modulation | Classic stereo chorus |
 | AquaChorus | Modulation | Liquid chorus / flanger |
 | Ensemble | Modulation | Vintage polysynth chorus and ensemble |
@@ -94,9 +96,9 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Rotary | Modulation | Rotating speaker cabinet |
 | Wah | Modulation | Wah pedal, manual or auto |
 | Free Delay | Delays | Any delay time, from one sample to 10 s |
-| Delay | Delays | Tempo-synced stereo delay |
+| Delay | Delays | Tempo-synced stereo delay with 256 timings per channel |
 | Echo | Delays | Tape-style echo, stereo or ping-pong |
-| Stereo Delay | Delays | Separate left/right times, cross feedback |
+| Stereo Delay | Delays | Free or synced stereo times, cross feedback |
 | Dub Echo | Delays | Two-head dub tape echo |
 | Tape Echo | Delays | Three-head tape echo with spring reverb |
 | Multiband Delay | Delays | Lows, mids and highs echo separately |
@@ -114,6 +116,7 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Opto Compressor | Dynamics & Stereo | Smooth optical levelling |
 | 3-Band Compressor | Dynamics & Stereo | Upward and downward in three bands |
 | Stereo Width | Dynamics & Stereo | Mid/side width, Haas, bass mono |
+| PrecisionUtility | Dynamics & Stereo | Control channel levels, pan and polarity |
 | Quadrature Stereo | Dynamics & Stereo | Wide stereo that sums to mono cleanly |
 | Spectral Filter | Spectral | Draw the spectrum's gain freehand |
 | Spectral Gate | Spectral | Gates each frequency against a drawn line |
@@ -122,6 +125,8 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 | Spectral Freeze | Spectral | Freezes or stretches the spectrum |
 | Spectral Pitch Quantizer | Spectral | Moves every partial to notes of a 12 × 12 matrix |
 | Sine Filterbank Retuner | Spectral | Resynthesises the sound retuned to a scale |
+| Spectral Stereoize | Spectral | Draw stereo width by frequency from mono to twice the width |
+| SpectralCompress | Spectral | Draw the target level for each frequency |
 | Granulation | Texture & Glitch | Live grain cloud |
 | Modal Body | Texture & Glitch | Plays the sound into a resonating object |
 | Reverser | Texture & Glitch | Plays windows backwards |
@@ -152,8 +157,8 @@ Next to the Resample, Loop Interval, Scratch and Granulator, there are these eff
 
 | Folder | What |
 | :--- | :--- |
-| `native/src/` | The C++ engine. `Engine.*` has the decoder thread, FIFO, windowed-sinc varispeed, Scratch, the chain and the viewers. `Scrub.*` is the phase vocoder behind Scratch, `Granular.*` the Granulator, `Catalog.cpp` the module catalogue (which modules, which controls are hidden), `AppModules.*` Reroute and Record, `plugins/` the nine plugins, and `android/` the AAudio output and JNI. |
-| `native/aquanode/` | The part of [Aquanode Modular](native/aquanode/README.md)'s sources that the engine compiles, unchanged. |
+| `native/src/` | The C++ engine. `Engine.*` has the decoder thread, the optional QuickMp3 reader, FIFO, windowed-sinc varispeed, Scratch, the chain and the viewers. `Scrub.*` is the phase vocoder behind Scratch, `Granular.*` the Granulator, `Catalog.cpp` the module catalogue (which modules, which controls are hidden), `AppModules.*` Reroute and Record, `plugins/` the nine plugins, and `android/` the AAudio output and JNI. |
+| `native/aquanode/` | The part of [Aquanode Modular](native/aquanode/README.md)'s sources used by the player. |
 | `android/` | The Kotlin / Jetpack Compose app and its Media3 session service. |
 | `scripts/` | Fetching JUCE and building the native library. |
 | `third_party/` | JUCE (not in this repository). |

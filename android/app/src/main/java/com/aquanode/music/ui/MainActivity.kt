@@ -3,12 +3,14 @@ package com.aquanode.music.ui
 import android.Manifest
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AColor
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -32,8 +34,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,14 +44,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.text.font.FontWeight
@@ -78,6 +75,7 @@ class MainActivity : ComponentActivity() {
         // media session stays up when the app is put away or the screen goes off
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         controller = MediaController.Builder(this, token).buildAsync()
+        if (savedInstanceState == null) openHandedFile(intent)
         val uiPrefs = getSharedPreferences("ui", Context.MODE_PRIVATE)
         setContent {
             var ink by remember { mutableStateOf(uiPrefs.getBoolean("ink", false)) }
@@ -94,6 +92,20 @@ class MainActivity : ComponentActivity() {
                 }, focus = focus, onFocus = { focus = it }, onFocusDone = { uiPrefs.edit().putFloat("focus", focus).apply() })
             }
         }
+    }
+
+    // "Open with": a song handed over by another app (a file manager) plays
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openHandedFile(intent)
+    }
+
+    private fun openHandedFile(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme != "content" && uri.scheme != "file") return
+        (application as App).player.playHanded(uri)
     }
 
     override fun onStop() {
@@ -147,17 +159,18 @@ fun MainScreen(app: App, onToggleLook: () -> Unit, focus: Float = 0f, onFocus: (
     val scratch by fx.scratch.collectAsStateWithLifecycle()
     val ahead by fx.lookahead.collectAsStateWithLifecycle()
     val autoOff by player.autoTurnOff.collectAsStateWithLifecycle()
+    val quickMp3 by player.quickMp3.collectAsStateWithLifecycle()
 
     LaunchReport(app)
 
     val pager = rememberPagerState(pageCount = { 2 })
+    // Back on the effects goes to the files (on the files it closes the app, as before)
+    val backScope = rememberCoroutineScope()
+    BackHandler(enabled = pager.currentPage == 1) { backScope.launch { pager.animateScrollToPage(0) } }
     val pillSpace = 132
     AppShell(
         pager = pager,
         onToggleLook = onToggleLook,
-        focus = focus, onFocus = onFocus, onFocusDone = onFocusDone,
-        autoTurnOff = autoOff,
-        onAutoTurnOff = { player.setAutoTurnOff(it) },
         files = {
             FilesScreen(
                 onPlay = { player.playTrack(it) }, onSort = { player.setSort(it) },
@@ -165,6 +178,8 @@ fun MainScreen(app: App, onToggleLook: () -> Unit, focus: Float = 0f, onFocus: (
                 onAskPermission = { ask.launch(audioPermission()) },
                 current = state.current, isPlaying = state.isPlaying, sort = sort,
                 folders = folders, shownFolders = shown, bottomPadding = pillSpace,
+                onFlushRecent = { player.flushRecent() },
+                onReloadRecent = { player.reloadRecent() },
             )
         },
         effects = {
@@ -172,6 +187,9 @@ fun MainScreen(app: App, onToggleLook: () -> Unit, focus: Float = 0f, onFocus: (
                 fx = fx, slots = slots, resample = resample, tempo = tempo, lanes = lanes,
                 interval = interval, granular = granular, scratch = scratch, songSeconds = state.duration,
                 visible = pager.currentPage == 1, bottomPadding = pillSpace,
+                focusKnob = { FocusKnob(focus, onFocus, onFocusDone) },
+                quickMp3 = quickMp3, onQuickMp3 = { player.setQuickMp3(it) },
+                autoTurnOff = autoOff, onAutoTurnOff = { player.setAutoTurnOff(it) },
             )
         },
         pill = { mod ->
@@ -189,6 +207,9 @@ fun MainScreen(app: App, onToggleLook: () -> Unit, focus: Float = 0f, onFocus: (
                 onScratchBegin = { player.scratchBegin(it) },
                 onScratchMove = { player.scratchMove(it) },
                 onScratchEnd = { player.scratchEnd(it) },
+                // Previous / Next held: with Scratch at its Inertia's speed, else in 10-second steps
+                onSweepStart = { dir -> val sc = if (ahead) scratch.copy(on = false) else scratch; player.sweepStart(dir, sc.on, sc.inertia) },
+                onSweepEnd = { player.sweepEnd() },
             )
         },
     )
@@ -199,11 +220,6 @@ fun MainScreen(app: App, onToggleLook: () -> Unit, focus: Float = 0f, onFocus: (
 fun AppShell(
     pager: androidx.compose.foundation.pager.PagerState,
     onToggleLook: () -> Unit,
-    focus: Float,
-    onFocus: (Float) -> Unit,
-    onFocusDone: () -> Unit,
-    autoTurnOff: Boolean,
-    onAutoTurnOff: (Boolean) -> Unit,
     files: @Composable () -> Unit,
     effects: @Composable () -> Unit,
     pill: @Composable (Modifier) -> Unit,
@@ -217,8 +233,6 @@ fun AppShell(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Logo(onClick = onToggleLook)
-                Spacer(Modifier.width(14.dp))
-                FocusKnob(focus, onFocus, onFocusDone)
             }
             // the tabs, as the phone's own music player has them
             Row(
@@ -240,60 +254,7 @@ fun AppShell(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                // Auto Turn Off: on, Android may pause the music (a video, a call); off, it plays on.
-                // A tap switches it; a finger held on it for 2 seconds says what it does.
-                var info by remember { mutableStateOf(false) }
-                val autoNow by androidx.compose.runtime.rememberUpdatedState(autoTurnOff)
-                val switchNow by androidx.compose.runtime.rememberUpdatedState(onAutoTurnOff)
-                Row(
-                    Modifier
-                        .align(Alignment.CenterVertically)
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown()
-                                down.consume()
-                                var held = true
-                                val up = withTimeoutOrNull(2000L) {
-                                    val r = waitForUpOrCancellation()
-                                    held = false
-                                    r
-                                }
-                                if (!held) {
-                                    if (up != null) { up.consume(); switchNow(!autoNow) }
-                                } else {
-                                    info = true
-                                    // (the rest of the touch is the popup's)
-                                    while (true) {
-                                        val ev = awaitPointerEvent()
-                                        ev.changes.forEach { it.consume() }
-                                        if (ev.changes.none { it.pressed }) break
-                                    }
-                                }
-                            }
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "Auto Turn Off", color = if (autoTurnOff) p.text else p.textDim, fontSize = 12.sp, maxLines = 1,
-                        fontFamily = p.titleFamily, fontStyle = p.titleStyle,
-                    )
-                    Switch(
-                        autoTurnOff, null,
-                        modifier = Modifier.scale(0.72f),
-                        colors = SwitchDefaults.colors(checkedTrackColor = p.accent),
-                    )
-                }
-                if (info) androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { info = false },
-                    title = { Text("Auto Turn Off") },
-                    text = {
-                        Text("Turning Auto Turn Off off lets Aquanode Music keep playing even when music plays in another app " +
-                             "(a video, another player, a call).\n\nTurned on, Aquanode Music stops whenever something else " +
-                             "wants to play, as music players usually do - and switching it on while Aquanode Music plays stops it.\n\n" +
-                             "Unplugging headphones always stops it.")
-                    },
-                    confirmButton = { androidx.compose.material3.TextButton({ info = false }) { Text("Close") } },
-                )
+                // Auto Turn Off moved to the Effects page, beside MP3 Quick Jumps (Toggles.kt)
             }
             Spacer(Modifier.padding(top = 14.dp))
             HorizontalPager(pager, Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
@@ -345,11 +306,11 @@ private fun LaunchReport(app: App) {
 }
 
 /**
- * The colour focus: a little knob of the colour circle beside the logo. Turn it (up or right) and the
+ * The colour focus: a little knob of the colour circle on the Effects page. Turn it (up or right) and the
  * whole look goes round the colours; it goes on round endlessly. Tap it twice for the app's own blue.
  */
 @Composable
-private fun FocusKnob(focus: Float, onFocus: (Float) -> Unit, onDone: () -> Unit) {
+internal fun FocusKnob(focus: Float, onFocus: (Float) -> Unit, onDone: () -> Unit) {
     val p = LocalPalette.current
     val now by androidx.compose.runtime.rememberUpdatedState(focus)
     val set by androidx.compose.runtime.rememberUpdatedState(onFocus)
@@ -357,7 +318,8 @@ private fun FocusKnob(focus: Float, onFocus: (Float) -> Unit, onDone: () -> Unit
     val ring = remember { androidx.compose.ui.graphics.Brush.sweepGradient(FOCUS_RING) }
     androidx.compose.foundation.Canvas(
         Modifier
-            .size(30.dp)
+            .size(48.dp)
+            .semantics { contentDescription = "Colour wheel. Drag to adjust, double-tap to reset." }
             .pointerInput(Unit) {
                 detectTapGestures(onDoubleTap = { set(0f); done() })
             }
@@ -374,7 +336,7 @@ private fun FocusKnob(focus: Float, onFocus: (Float) -> Unit, onDone: () -> Unit
                 }
             }
     ) {
-        val r = size.minDimension / 2f
+        val r = 15.dp.toPx()
         val c = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
         // the circle of colours (turned so the app's own blue sits at the top), the knob's face, its mark
         rotate(-90f) { drawCircle(ring, r, c) }

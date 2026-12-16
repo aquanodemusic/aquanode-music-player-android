@@ -340,6 +340,19 @@ class FxChain(context: Context) {
         saveSoon()
     }
 
+    /**
+     * the effect before or after this one (dir -1 / +1), in the picker's order of the effects this slot can
+     * hold (round from the last to the first): put in place of this one, as picking it would.
+     */
+    fun step(slot: Int, dir: Int) {
+        val cur = _slots.value.getOrNull(slot)?.module ?: return
+        val list = FxCatalog.groups.flatMap { it.second }.filter { allowed(it, slot) }
+        if (list.isEmpty()) return
+        val i = list.indexOfFirst { it.typeId == cur.typeId }
+        val next = if (i < 0) list.first() else list[((i + dir) % list.size + list.size) % list.size]
+        load(slot, next.typeId)
+    }
+
     fun move(slot: Int, to: Int) {
         if (slot == to || !canMove(slot, to)) return
         NativeEngine.moveSlot(slot, to)

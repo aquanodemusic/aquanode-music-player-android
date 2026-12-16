@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "QuickMp3.h"
 #include "Catalog.h"
 #include "AppModules.h"
 #include "LanesAccess.h"
@@ -138,6 +139,9 @@ Engine::Engine()
    #if JUCE_USE_MP3AUDIOFORMAT
     formats.registerFormat (new juce::MP3AudioFormat(), false);
    #endif
+    quickFormats.registerFormat (new juce::WavAudioFormat(), true);
+    quickFormats.registerFormat (new juce::FlacAudioFormat(), false);
+    quickFormats.registerFormat (new quickmp3::QuickMp3Format(), false);
     tmpL.resize (8192);
     tmpR.resize (8192);
     scrub.prepare (48000.0);
@@ -476,13 +480,15 @@ void Engine::decoderLoop()
             scratch.clear();
             const juce::File f (path);
             std::unique_ptr<juce::AudioFormatReader> r;
+            auto& fm = quickMp3.load() ? quickFormats : formats;   // (Effects > MP3)
             if (f.existsAsFile())
             {
-                r.reset (formats.createReaderFor (f));
+                r.reset (fm.createReaderFor (f));
                 if (r == nullptr)   // no extension to go by (a /proc/self/fd/ path): let every format try
                     if (auto in = f.createInputStream())
-                        r.reset (formats.createReaderFor (std::unique_ptr<juce::InputStream> (std::move (in))));
+                        r.reset (fm.createReaderFor (std::unique_ptr<juce::InputStream> (std::move (in))));
             }
+            warmMp3 = r != nullptr && quickMp3.load() && r->getFormatName() == "MP3 file";
             {
                 std::lock_guard<std::mutex> lk (fifoMutex);
                 flushLocked (0);
@@ -567,6 +573,16 @@ void Engine::decoderLoop()
         // after a jump the audio side waited for this first audio
         if ((seekTo >= 0 || reader == nullptr) && ! scratchOn.load())
             awaitingSeek.store (false);
+
+        // QuickMp3: once the song plays with its buffer full, its frames are scanned to the end (headers
+        // only, well within the buffer's time), so that every jump after is quick; it reads on where it was, the same
+        // samples
+        if (warmMp3 && reader != nullptr && ! scratchOn.load() && ! doLoad && fifo.available() >= decoderLookahead() - kChunk)
+        {
+            warmMp3 = false;
+            if (reader->lengthInSamples > 1)
+                reader->read (&buf, 0, 1, reader->lengthInSamples - 1, true, true);
+        }
 
         // a freshly loaded song is ready (and starts) once the first audio is waiting
         if (doLoad && reader != nullptr)
@@ -1540,7 +1556,9 @@ juce::String Engine::catalogJson()
             o->setProperty ("interval", p.interval);
             o->setProperty ("unit", p.unitSuffix);
             o->setProperty ("row", p.row);
-            const bool hide = p.hidden || p.calibration || hiddenIds.contains (p.id);
+            const bool hide = (t == "plugin.floweq" && p.id.startsWith ("draw"))
+                           || (t == "plugin.spectralcompress" && p.id.startsWithChar ('c') && p.id.substring (1).containsOnly ("0123456789"))
+                           || p.hidden || p.calibration || hiddenIds.contains (p.id);
             o->setProperty ("hidden", hide);
             o->setProperty ("target", ! hide && p.modulatable && ! p.affectsRouting && p.type != ParamType::Button);
             if (skews != nullptr && params.size() < (int) skews->size() && std::abs ((*skews)[(size_t) params.size()] - 1.0f) > 1.0e-4f)
@@ -1568,7 +1586,7 @@ juce::String Engine::catalogJson()
                 o->setProperty ("vis2Eq", p.visibleWhen2Equals);
             }
             params.add (juce::var (o));
-            if (p.id == "c0" && p.hidden) { curve = true; curveDefault = p.defaultValue; }
+            if (p.id == "c0" && hide) { curve = true; curveDefault = p.defaultValue; }
         }
         m->setProperty ("params", params);
         if (curve)

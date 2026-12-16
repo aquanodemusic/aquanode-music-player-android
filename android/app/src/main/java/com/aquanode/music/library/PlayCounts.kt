@@ -21,4 +21,23 @@ class PlayCounts(context: Context) {
         prefs.edit().putInt(path, count(path) + 1).apply()
         _version.value += 1
     }
+
+    // ---- the songs played last, newest first: at most RECENT_KEEP, each once --------------------------
+    // Only a list of the songs' paths, kept on the phone; flushing it forgets the list, never a song.
+    private val recentPrefs: SharedPreferences = context.getSharedPreferences("recent_played", Context.MODE_PRIVATE)
+
+    fun recent(): List<String> = (recentPrefs.getString("list", "") ?: "").split('\n').filter { it.isNotEmpty() }
+
+    fun touchRecent(path: String) {
+        val list = listOf(path) + recent().filter { it != path }
+        recentPrefs.edit().putString("list", list.take(RECENT_KEEP).joinToString("\n")).apply()
+        _version.value += 1
+    }
+
+    fun flushRecent() {
+        recentPrefs.edit().remove("list").apply()
+        _version.value += 1
+    }
+
+    companion object { const val RECENT_KEEP = 100 }
 }

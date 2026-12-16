@@ -342,6 +342,8 @@ public:
     // the piano Spectrogram's notes ahead: the playing song read once more, whole (Ahead.h); on, every
     // song loaded is read so
     void setAhead (bool on);
+    // MP3s opened with QuickMp3 (quick jumps) or JUCE's own reader: from the next song loaded
+    void setQuickMp3 (bool on) { quickMp3.store (on); }
     float aheadProgress() const { return ahead.progress(); }
     int aheadRows (float* out, int maxN, double keyLo, double keyHi, int maxOrder, double t0, double dt, int count, double speed)
         { return ahead.rows (out, maxN, keyLo, keyHi, maxOrder, t0, dt, count, speed); }
@@ -356,6 +358,11 @@ private:
     void prepareUnit (Unit& u, double sr);
 
     juce::AudioFormatManager formats;
+    // the same with QuickMp3 (QuickMp3.h) for MP3: quick, sample-exact jumps; which one a song is opened
+    // with: quickMp3 (Effects > MP3), at its loading. warmMp3: its frames still to be scanned once (decoder thread).
+    juce::AudioFormatManager quickFormats;
+    std::atomic<bool> quickMp3 { true };
+    bool warmMp3 { false };
 
     // decoder side
     std::thread decoder;

@@ -64,6 +64,8 @@ object NativeEngine {
     @JvmStatic external fun setScratchSmooth(seconds: Float)
     /** the piano Spectrogram's notes ahead: the playing song (and each one loaded after) read whole once more */
     @JvmStatic external fun setAhead(on: Boolean)
+    /** MP3s opened with QuickMp3 (quick jumps) or JUCE's own reader, from the next song loaded */
+    @JvmStatic external fun setQuickMp3(on: Boolean)
     /** how much of the song is read for it, 0..1 */
     @JvmStatic external fun aheadProgress(): Float
     /** count rows of the piano view at song times t0 + i * dt seconds, as heard at speed; out: count * points dB */

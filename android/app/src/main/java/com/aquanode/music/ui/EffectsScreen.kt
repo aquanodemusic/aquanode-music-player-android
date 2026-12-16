@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -75,6 +77,11 @@ fun EffectsScreen(
     songSeconds: Double,
     visible: Boolean,
     bottomPadding: Int,
+    focusKnob: @Composable () -> Unit,
+    quickMp3: Boolean = true,
+    onQuickMp3: (Boolean) -> Unit = {},
+    autoTurnOff: Boolean = true,
+    onAutoTurnOff: (Boolean) -> Unit = {},
 ) {
     val p = LocalPalette.current
     val ahead by fx.lookahead.collectAsState()
@@ -98,6 +105,7 @@ fun EffectsScreen(
                 PillButton("Stop", { fx.setLookahead(false) }, active = true)
             }
         }
+        item { PlaybackToggles(focusKnob, quickMp3, onQuickMp3, autoTurnOff, onAutoTurnOff) }
         item { Box(Modifier.alpha(if (ahead) 0.45f else 1f)) { ResampleCard(resample) { fx.setResample(it) } } }
         item { IntervalCard(fx, interval, songSeconds) }
         item { ScratchCard(scratch) { fx.setScratch(it) } }
@@ -250,7 +258,8 @@ private fun ScratchCard(sc: com.aquanode.music.fx.ScratchState, onChange: (com.a
                 CardTitle("Scratch")
                 if (!Collapse.collapsed("scratch"))
                     Text("A phase vocoder. Touch the playhead and the song glides after your finger at its own pitch; where it has caught up, " +
-                         "it freezes. Let go and it plays on from there. It turns the Granulator off.",
+                         "it freezes. Let go and it plays on from there. It turns the Granulator off. " +
+                         "If on, Inertia affects forward and rewind speeds when pressed.",
                         color = p.textDim, fontSize = 12.sp)
             }
             Switch(sc.on, { onChange(sc.copy(on = it)) }, colors = SwitchDefaults.colors(checkedTrackColor = p.accent))
@@ -432,33 +441,56 @@ private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, sl
                 CardTitle(m.name, Modifier.clickable { pick = true })
                 ModulePicker(index, pick, { pick = false }) { fx.load(index, it) }
             }
-            IconButton(onClick = { fx.setBypass(index, !s.bypass) }, modifier = Modifier.size(36.dp)) {
+            // the buttons closer together, so the name has more room (the icons keep their size)
+            IconButton(onClick = { fx.setBypass(index, !s.bypass) }, modifier = Modifier.size(28.dp)) {
                 Icon(Icons.Default.PowerSettingsNew, if (s.bypass) "Turn on" else "Bypass",
                     tint = if (s.bypass) p.textDim.copy(alpha = 0.5f) else p.accent)
             }
-            IconButton(onClick = { fx.unload(index) }, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = { fx.unload(index) }, modifier = Modifier.size(26.dp)) {
                 Icon(Icons.Default.Close, "Unload this module", tint = p.textDim, modifier = Modifier.size(20.dp))
+            }
+            // the effect before / after this one in the picker, in its place
+            IconButton(onClick = { fx.step(index, -1) }, modifier = Modifier.size(26.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "The effect before", tint = p.textDim, modifier = Modifier.size(20.dp))
+            }
+            IconButton(onClick = { fx.step(index, 1) }, modifier = Modifier.size(26.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, "The effect after", tint = p.textDim, modifier = Modifier.size(20.dp))
             }
             val up = fx.canMove(index, index - 1)
             val down = fx.canMove(index, index + 1)
-            IconButton(onClick = { fx.move(index, index - 1) }, enabled = up, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = { fx.move(index, index - 1) }, enabled = up, modifier = Modifier.size(26.dp)) {
                 Icon(Icons.Default.ArrowUpward, "Move up", tint = p.textDim.copy(alpha = if (up) 1f else 0.3f), modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { fx.move(index, index + 1) }, enabled = down, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = { fx.move(index, index + 1) }, enabled = down, modifier = Modifier.size(26.dp)) {
                 Icon(Icons.Default.ArrowDownward, "Move down", tint = p.textDim.copy(alpha = if (down) 1f else 0.3f), modifier = Modifier.size(20.dp))
             }
-            CollapseChevron("slot$index")
+            CollapseChevron("slot$index", Modifier.size(28.dp))
         }
         if (!Collapse.collapsed("slot$index")) {
         Column(Modifier.alpha(if (s.bypass) 0.45f else 1f)) {
             // the module's own controls (the lanes' Shape and Step sit with each lane below)
-            val shown = m.params.filter { s.isVisible(it) && !(isLanes && (it.id.startsWith("shape") || it.id.startsWith("step"))) }
+            val flow = m.typeId == "plugin.floweq"
+            var page by remember(index, m.typeId) { mutableStateOf(0) }
+            var target by remember(index, m.typeId) { mutableStateOf(1) }
+            if (flow) {
+                VSpace(10)
+                Segmented(listOf("Bell 1", "Bell 2", "Bell 3"), page, { page = it })
+            }
+            val shown = m.params.filter { prm ->
+                if (!s.isVisible(prm)) return@filter false
+                val id = prm.id
+                when {
+                    flow -> id.startsWith("f${page}_") && id.count { it == '_' } == 1
+                    isLanes -> !id.startsWith("shape") && !id.startsWith("step")
+                    else -> true
+                }
+            }
             // the graphic EQs: their dots on a graph first, then the knobs (of the dot selected)
             if (m.typeId in EQ_GRAPH_TYPES) { VSpace(10); EqGraph(fx, index, s) }
             if (shown.isNotEmpty()) {
                 VSpace(8)
                 // the knobs together, then the menus and buttons
-                val knobs = shown.filter { it.kind == ParamKind.ROTARY || it.kind == ParamKind.HBAR }
+                val knobs = shown.filter { it.kind == ParamKind.ROTARY || it.kind == ParamKind.HBAR || it.isLongList }
                 val others = shown.filter { it !in knobs }
                 if (knobs.isNotEmpty())
                     FlowRow(horizontalArrangement = Arrangement.Start, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -468,6 +500,23 @@ private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, sl
                     FlowRow(horizontalArrangement = Arrangement.Start, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         others.forEach { prm -> ParamControl(fx, index, s, prm) }
                     }
+            }
+            if (flow) {
+                VSpace(8)
+                Segmented(listOf("Frequency", "Gain", "Q"), target, { target = it })
+                VSpace(8)
+                val base = "f${page}_" + listOf("freq", "gain", "q")[target]
+                val synced = s.value(base + "_sync") > 0.5f
+                FlowRow(verticalArrangement = Arrangement.Center) {
+                    m.param(base + "_sync")?.let { prm ->
+                        PillButton("Sync", { fx.setParam(index, prm, if (synced) 0f else 1f) }, active = synced)
+                    }
+                    if (synced) m.param(base + "_syncdiv")?.let { prm ->
+                        ChoiceBox("Cycle", prm.choices, s.value(prm.id).safeRound(), { fx.setParam(index, prm, it.toFloat()) })
+                    } else m.param(base + "_time")?.let { ParamControl(fx, index, s, it) }
+                }
+                VSpace(8)
+                CurveEditor(fx, index, s, page * 3 + target)
             }
             // drawn curves, note matrices, viewers
             if (m.curve) { VSpace(10); CurveEditor(fx, index, s) }
@@ -514,6 +563,19 @@ private fun ParamControl(fx: FxChain, slot: Int, s: SlotState, prm: FxParam) {
         PillButton(prm.label, { fx.setParam(slot, prm, if (v > 0.5f) 0f else 1f) }, active = v > 0.5f)
         return
     }
+    when {
+        // a long list (for example, the delays' note values): a knob
+        prm.isLongList -> Knob(
+            prm.label, prm.toNorm(v), prm.format(v),
+            { fx.setParam(slot, prm, prm.fromNorm(it)) },
+            { fx.setParam(slot, prm, prm.def) },
+        )
+        else -> ParamControlPlain(fx, slot, prm, v)
+    }
+}
+
+@Composable
+private fun ParamControlPlain(fx: FxChain, slot: Int, prm: FxParam, v: Float) {
     when (prm.kind) {
         ParamKind.COMBO, ParamKind.STEPPED ->
             ChoiceBox(prm.label, prm.choices, v.safeRound(), { fx.setParam(slot, prm, it.toFloat()) })

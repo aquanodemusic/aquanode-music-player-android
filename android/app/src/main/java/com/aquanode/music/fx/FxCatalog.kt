@@ -32,6 +32,8 @@ data class FxParam(
     val skew: Float = 1f,          // a plugin knob's skew (JUCE's NormalisableRange)
 ) {
     val isChoice get() = kind == ParamKind.COMBO || kind == ParamKind.STEPPED
+    /** a list too long for a menu (for example, the delays' note values): drawn as a knob */
+    val isLongList get() = isChoice && choices.size > 24
 
     /** knob travel 0..1 -> value */
     fun fromNorm(n: Float): Float {

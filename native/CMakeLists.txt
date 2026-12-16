@@ -166,9 +166,11 @@ set (AQ_SOURCES
     # stereo
     ${M}/Effects/StereoAndBands/QuadratureModule.cpp
     ${M}/Effects/StereoAndBands/StereoWidthModule.cpp
+    ${M}/Effects/StereoAndBands/PrecisionUtilityModule.cpp
     # filters
     ${M}/Filters/CombsAndPitch/CenterCombModule.cpp
     ${M}/Filters/CombsAndPitch/CombFilterModule.cpp
+    ${M}/Filters/CombsAndPitch/CombFilterStereoModule.cpp
     ${M}/Filters/CombsAndPitch/PitchEQModule.cpp
     ${M}/Filters/EQ/BellEQModule.cpp
     ${M}/Filters/EQ/EqualLoudnessModule.cpp
@@ -197,6 +199,7 @@ set (ENGINE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/LanesModule.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/PluginModule.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Granular.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/QuickMp3.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Scrub.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/AppStubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Ahead.cpp

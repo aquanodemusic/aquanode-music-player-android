@@ -7,7 +7,9 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.aquanode.music.engine.NativeEngine
@@ -30,7 +32,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class SortMode(val label: String) { NAME("Name"), DATE("Date"), PLAYED("Most played") }
+// short: the files header's name for it (the menu shows label)
+enum class SortMode(val label: String, val short: String = label) {
+    NAME("Name"), DATE("Date"), PLAYED("Most played"), RECENT("Previously played", "Previous")
+}
 
 enum class PlayMode(val label: String) { REPEAT_ONE("Repeat this song"), NEXT("Play the next one"), RANDOM("Play a random one") }
 
@@ -67,11 +72,15 @@ class PlayerController(private val app: Context) {
         .map { list -> list.map { it.folder }.distinct().sortedWith(compareBy(Collator.getInstance()) { it }) }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    // "Previously played": the order as it was when the list was last opened, flushed or rescanned, so a
+    // song played from it does not jump to the top under the finger (and Next goes on down the list)
+    private val recentShown = MutableStateFlow(counts.recent())
+
     val visibleTracks: StateFlow<List<Track>> =
-        combine(_allTracks, sort, shownFolders, counts.version) { all, s, shown, _ -> arrange(all, s, shown) }
+        combine(_allTracks, sort, shownFolders, counts.version, recentShown) { all, s, shown, _, recent -> arrange(all, s, shown, recent) }
             .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    private fun arrange(all: List<Track>, s: SortMode, shown: Set<String>): List<Track> {
+    private fun arrange(all: List<Track>, s: SortMode, shown: Set<String>, recent: List<String>): List<Track> {
         val list = if (shown.isEmpty()) all else all.filter { it.folder in shown }
         val collator = Collator.getInstance().apply { strength = Collator.SECONDARY }
         val byName = compareBy<Track, String>(collator) { it.name }
@@ -82,12 +91,29 @@ class PlayerController(private val app: Context) {
                 val c = list.associate { it.path to counts.count(it.path) }
                 list.sortedWith(compareByDescending<Track> { c[it.path] ?: 0 }.then(byName))
             }
+            // the songs played last, newest first (up to 100; songs no longer on the phone drop out)
+            SortMode.RECENT -> {
+                val byPath = list.associateBy { it.path }
+                recent.mapNotNull { byPath[it] }
+            }
         }
     }
 
     fun setSort(s: SortMode) {
+        if (s == SortMode.RECENT) recentShown.value = counts.recent()
         sort.value = s
         prefs.edit().putString("sort", s.name).apply()
+    }
+
+    /** "Previously played" in the order as it is now (its reload button) */
+    fun reloadRecent() {
+        recentShown.value = counts.recent()
+    }
+
+    /** forgets the "Previously played" list (only the list: no song is touched) */
+    fun flushRecent() {
+        counts.flushRecent()
+        recentShown.value = emptyList()
     }
 
     fun setShownFolders(f: Set<String>) {
@@ -99,6 +125,7 @@ class PlayerController(private val app: Context) {
         com.aquanode.music.CrashReport.crumb("library: rescan")
         scope.launch {
             val list = withContext(Dispatchers.IO) { runCatching { Library.scan(app) }.getOrDefault(emptyList()) }
+            recentShown.value = counts.recent()
             _allTracks.value = list
             _scanned.value = true
             // folders that are gone stay out of the filter
@@ -139,7 +166,33 @@ class PlayerController(private val app: Context) {
     /** the songs played before this one, newest last (for Previous) */
     private val history = ArrayDeque<Track>()
 
+    /** Play the supplied file. Different folders and providers can contain tracks with identical names. */
+    fun playHanded(uri: Uri) {
+        val all = _allTracks.value
+        val mediaId = if (uri.authority == MediaStore.AUTHORITY && uri.pathSegments.firstOrNull() != "internal")
+            uri.lastPathSegment?.toLongOrNull() else null
+        val known = all.firstOrNull { it.uri == uri }
+            ?: mediaId?.let { id -> all.firstOrNull { it.id == id } }
+            ?: if (uri.scheme == "file") all.firstOrNull { it.path == uri.path } else null
+        if (known != null) {
+            playTrack(known)
+            return
+        }
+        var name: String? = null
+        try {
+            app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) name = c.getString(0)
+            }
+        } catch (_: Exception) {}
+        if (name == null) name = uri.lastPathSegment?.substringAfterLast('/')
+        val file = name ?: "Song"
+        val ext = file.substringAfterLast('.', "").lowercase()
+        playTrack(Track(id = -1L, path = uri.toString(), name = file.substringBeforeLast('.'), ext = ext, folder = "",
+                        dateModified = 0L, durationMs = 0L, uri = uri))
+    }
+
     fun playTrack(t: Track, fromHistory: Boolean = false) {
+        sweepEnd()  // A held button must never seek through a newly selected track.
         val before = _state.value.current
         if (!fromHistory && before != null && before.path != t.path) {
             history.addLast(before)
@@ -153,6 +206,12 @@ class PlayerController(private val app: Context) {
         ended = false
         artwork = null
         counts.increment(t.path)
+        if (t.id >= 0) {   // (a song of the library; not one handed over from elsewhere)
+            counts.touchRecent(t.path)
+            // an empty "Previously played" shows the first song at once (nothing can jump under the finger yet)
+            if (recentShown.value.isEmpty()) recentShown.value = counts.recent()
+        }
+        NativeEngine.setQuickMp3(quickMp3.value)   // (Effects > MP3 Quick Jumps)
         NativeEngine.load(t.path, true)
         if (!NativeEngine.startStream())
             Toast.makeText(app, "The audio output could not be opened", Toast.LENGTH_SHORT).show()
@@ -215,6 +274,63 @@ class PlayerController(private val app: Context) {
         NativeEngine.scratchEnd()
         _state.value = _state.value.copy(position = NativeEngine.position())
         onChange?.invoke()
+    }
+
+    // ---- Previous / Next held: the song swept through ---------------------------------------
+    // With Scratch on (Fine too): the song glides on (or back) at the Inertia's top speed - 2x with Inertia off -
+    // heard as it goes, like a hand on it. With Scratch off: 10-second steps, each heard for a moment. Let go: it
+    // plays on from there (or stays paused).
+    private var sweepJob: Job? = null
+    private var sweepPausedBefore = false
+
+    fun sweepStart(direction: Int, scratchOn: Boolean, inertia: Float) {
+        val s = _state.value
+        if (s.current == null || s.loading || sweepJob != null || NativeEngine.loadState() != 2) return
+        val dur = s.duration
+        if (dur <= 0.0) return
+        if (scratchOn) {
+            stopStreamJob?.cancel()
+            NativeEngine.startStream()
+            val speed = if (inertia > 0f) com.aquanode.music.fx.inertiaTopSpeed(inertia).toDouble() else 2.0
+            var target = livePosition().coerceIn(0.0, dur)
+            scratching = true
+            NativeEngine.scratchBegin(target)
+            sweepJob = scope.launch {
+                var last = System.nanoTime()
+                while (isActive) {
+                    delay(16)
+                    val now = System.nanoTime()
+                    target = (target + direction * speed * (now - last) / 1.0e9).coerceIn(0.0, dur)
+                    last = now
+                    NativeEngine.scratchMove(target)
+                }
+            }
+        } else {
+            sweepPausedBefore = !s.isPlaying
+            if (sweepPausedBefore) play()   // (heard while held; paused again on letting go)
+            sweepJob = scope.launch {
+                var pos = livePosition()
+                while (isActive) {
+                    pos = (pos + 10.0 * direction).coerceIn(0.0, maxOf(0.0, dur - 1.0))
+                    seekTo(pos)
+                    delay(350)   // the moment heard at each step
+                    pos = livePosition()
+                }
+            }
+        }
+    }
+
+    fun sweepEnd() {
+        val job = sweepJob ?: return
+        job.cancel()
+        sweepJob = null
+        if (scratching) {
+            scratchEnd()
+            if (!_state.value.isPlaying) scheduleStreamStop()
+        } else if (sweepPausedBefore) {
+            sweepPausedBefore = false
+            pause()
+        }
     }
 
     fun seekTo(seconds: Double) {
@@ -356,7 +472,10 @@ class PlayerController(private val app: Context) {
 
         val loops = NativeEngine.loopCount()
         if (loops != lastLoops) {
-            s.current?.let { t -> repeat(loops - lastLoops) { counts.increment(t.path) } }
+            s.current?.let { t ->
+                repeat(loops - lastLoops) { counts.increment(t.path) }
+                if (t.id >= 0) counts.touchRecent(t.path)   // (a song beginning again is played again)
+            }
             lastLoops = loops
         }
         val playingNow = NativeEngine.isPlaying()
@@ -368,7 +487,7 @@ class PlayerController(private val app: Context) {
         )
         if (!loading && s.isPlaying != playingNow) onChange?.invoke()
 
-        if (!loading && !playingNow) scheduleStreamStop()
+        if (!loading && !playingNow && sweepJob == null) scheduleStreamStop()
     }
 
     private fun scheduleStreamStop() {
@@ -392,6 +511,15 @@ class PlayerController(private val app: Context) {
      * Switching it on again while it plays pauses it.
      */
     val autoTurnOff = MutableStateFlow(prefs.getBoolean("autoTurnOff", true))
+
+    /** MP3 Quick Jumps: MP3s opened with the app's own reader (quick jumps); off, JUCE's (from the next song) */
+    val quickMp3 = MutableStateFlow(prefs.getBoolean("quickMp3", true))
+
+    fun setQuickMp3(on: Boolean) {
+        quickMp3.value = on
+        prefs.edit().putBoolean("quickMp3", on).apply()
+        NativeEngine.setQuickMp3(on)
+    }
 
     fun setAutoTurnOff(on: Boolean) {
         autoTurnOff.value = on

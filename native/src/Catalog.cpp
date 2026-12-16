@@ -47,6 +47,8 @@ const std::vector<CatalogEntry>& catalog()
         { "filter.filtertable",  "Filters & EQ",       "view", "" },
         { "fx.pitcheq",          "Filters & EQ",       "", "" },
         { "filter.resonance",    "Filters & EQ",       "reactance", "" },
+        { "plugin.floweq", "Filters & EQ", "", "" },
+        { "filter.combstereo", "Filters & EQ", "", "" },
 
         // ---- Modulation ---------------------------------------------------------
         { "fx.chorus",           "Modulation",         "", "" },
@@ -86,6 +88,7 @@ const std::vector<CatalogEntry>& catalog()
         { "fx.threebandcomp",    "Dynamics & Stereo",  "", "" },
         { "fx.stereowidth",      "Dynamics & Stereo",  "", "" },
         { "fx.quadrature",       "Dynamics & Stereo",  "saveIR", "" },
+        { "fx.precisionutility", "Dynamics & Stereo", "", "" },
 
         // ---- Spectral -------------------------------------------------------------
         { "fx.specfilter",       "Spectral",           "", "" },
@@ -95,6 +98,8 @@ const std::vector<CatalogEntry>& catalog()
         { "fx.specfreeze",       "Spectral",           "", "" },
         { "fx.specquantize",     "Spectral",           "loadCycle noteSource", "noteSource=0" },
         { "fx.sineretuner",      "Spectral",           "", "" },
+        { "plugin.spectralstereoize", "Spectral", "c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51 c52 c53 c54 c55 c56 c57 c58 c59 c60 c61 c62 c63", "" },
+        { "plugin.spectralcompress", "Spectral", "mode scMorph scLink morphClarity morphAmount visSmooth fftSize overlap", "" },
 
         // ---- Texture & Glitch -------------------------------------------------------
         { "fx.granulation",      "Texture & Glitch",   "", "" },
@@ -145,6 +150,11 @@ const CatalogEntry* findCatalogEntry (const juce::String& typeId)
 const char* catalogBlurb (const juce::String& typeId)
 {
     static const std::pair<const char*, const char*> blurbs[] = {
+        { "plugin.spectralcompress", "Compress toward a drawn target level at each frequency" },
+        { "plugin.spectralstereoize", "Draw how wide each frequency is, mono to twice" },
+        { "fx.precisionutility", "Pan and level each input channel and blend inverted polarity" },
+        { "filter.combstereo", "Up to 16 tuned stereo combs with chords and freeze" },
+        { "plugin.floweq", "Animate three EQ bells with nine drawable loops" },
         { "fx.pitchshift", "Grain-based pitch shift, ±2 octaves" },
         { "fx.livepitch", "Pitch and formants moved separately" },
         { "fx.srreduce", "Sample-rate reduction, aliasing shimmer" },

@@ -49,6 +49,13 @@ import com.aquanode.music.engine.NativeEngine
 import com.aquanode.music.player.PlayMode
 import com.aquanode.music.player.PlayerState
 import kotlinx.coroutines.isActive
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.indication
 
 /** The pill at the bottom: the song, mode, play / pause, next, and the bar to move around in it. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -66,6 +73,8 @@ fun MiniPlayer(
     onScratchBegin: (Double) -> Unit = {},
     onScratchMove: (Double) -> Unit = {},
     onScratchEnd: (Double) -> Unit = {},
+    onSweepStart: (Int) -> Unit = {},   // Previous (-1) / Next (+1) held: the song swept through
+    onSweepEnd: () -> Unit = {},
 ) {
     val p = LocalPalette.current
     var dragging by remember { mutableStateOf(false) }
@@ -101,8 +110,10 @@ fun MiniPlayer(
             // the pill is solid: a touch anywhere on it stays here and never reaches the song list below
             .pointerInput(Unit) {
                 awaitPointerEventScope {
+                    // Consume blank-area downs only. Consuming moves in Final cancels
+                    // child button gestures as soon as a resting finger shifts.
                     while (true) awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final)
-                        .changes.forEach { if (!it.isConsumed) it.consume() }
+                        .changes.forEach { if (!it.previousPressed && it.pressed && !it.isConsumed) it.consume() }
                 }
             }
             .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 4.dp)
@@ -120,8 +131,8 @@ fun MiniPlayer(
                     s.mode.label, color = p.pillDim, fontSize = 12.sp, maxLines = 1,
                 )
             }
-            IconButton(onClick = onPrevious) {
-                Icon(Icons.Default.SkipPrevious, "Previous song", tint = p.pillText, modifier = Modifier.size(30.dp))
+            HoldButton(onPrevious, { onSweepStart(-1) }, onSweepEnd) {
+                Icon(Icons.Default.SkipPrevious, "Previous song (hold to rewind)", tint = p.pillText, modifier = Modifier.size(30.dp))
             }
             IconButton(onClick = onToggle, modifier = Modifier.size(52.dp)) {
                 Icon(
@@ -129,8 +140,8 @@ fun MiniPlayer(
                     if (s.isPlaying) "Pause" else "Play", tint = p.pillText, modifier = Modifier.size(36.dp),
                 )
             }
-            IconButton(onClick = onNext) {
-                Icon(Icons.Default.SkipNext, "Next song", tint = p.pillText, modifier = Modifier.size(30.dp))
+            HoldButton(onNext, { onSweepStart(1) }, onSweepEnd) {
+                Icon(Icons.Default.SkipNext, "Next song (hold to fast-forward)", tint = p.pillText, modifier = Modifier.size(30.dp))
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 6.dp)) {
@@ -250,3 +261,53 @@ fun MiniPlayer(
 /** the parts of a song outside the Loop Interval */
 val OUTSIDE_GREEN = Color(0xFF4ADE80)
 val OUTSIDE_GREEN_PLAYED = Color(0xFFB9F6CF)
+
+/**
+ * Previous / Next: a tap is the button as before; held for 0.4 s, it sweeps through the song until let go
+ * (the circle lights while pressed, as an icon button's)
+ */
+@Composable
+private fun HoldButton(onTap: () -> Unit, onHoldStart: () -> Unit, onHoldEnd: () -> Unit, content: @Composable () -> Unit) {
+    val tapNow by rememberUpdatedState(onTap)
+    val startNow by rememberUpdatedState(onHoldStart)
+    val endNow by rememberUpdatedState(onHoldEnd)
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .indication(source, androidx.compose.material3.ripple(bounded = false, radius = 24.dp))
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                onClick { tapNow(); true }
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    val press = PressInteraction.Press(down.position)
+                    source.tryEmit(press)
+                    var released = false
+                    var holding = false
+                    try {
+                        // Only the timeout starts a sweep. A cancelled press is never a tap.
+                        val tap = withTimeoutOrNull(400L) {
+                            waitForUpOrCancellation()?.also { it.consume() } != null
+                        }
+                        if (tap == null) {
+                            holding = true
+                            startNow()
+                            released = waitForUpOrCancellation()?.also { it.consume() } != null
+                        } else if (tap) {
+                            released = true
+                            tapNow()
+                        }
+                    } finally {
+                        if (holding) endNow()
+                        source.tryEmit(if (released) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) { content() }
+}
