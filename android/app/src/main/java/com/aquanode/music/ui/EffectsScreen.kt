@@ -117,6 +117,11 @@ fun EffectsScreen(
                 else SlotCard(fx, i, s, visible, slots, lanes)
             }
         }
+        item(key = "limiter") {
+            val mode by fx.limiterMode.collectAsState()
+            val time by fx.limiterTime.collectAsState()
+            LimiterCard(mode, time, { fx.setLimiterMode(it) }, { fx.setLimiterTime(it) })
+        }
         item {
             val tempoTypes = setOf("fx.delay", "fx.echo", "fx.dubecho", "fx.tapeecho", "fx.multibanddelay",
                 "fx.reverser", "fx.stutter", "fx.beatrepeat", "fx.wah", "fx.trancegate", "fx.beatstretcher")
@@ -267,26 +272,59 @@ private fun ScratchCard(sc: com.aquanode.music.fx.ScratchState, onChange: (com.a
         }
         if (!Collapse.collapsed("scratch")) Column(Modifier.alpha(if (sc.on) 1f else 0.45f)) {
             VSpace(8)
-            Segmented(listOf("Coarse", "Fine"), if (sc.fine) 1 else 0, { onChange(sc.copy(fine = it == 1)) })
+            Segmented(listOf("Coarse", "Fine", "Stretch"), if (sc.stretch) 2 else if (sc.fine) 1 else 0,
+                { onChange(sc.copy(fine = it == 1, stretch = it == 2)) })
             Text(
-                if (sc.fine) "Fine: the whole bar is %.1f seconds of the song, from where your finger lands.".format(sc.fineSeconds)
+                if (sc.stretch) "Stretch: the song plays by itself at %s, same pitch.".format(stretchText(sc.stretchSpeed))
+                else if (sc.fine) "Fine: the whole bar is %.1f seconds of the song, from where your finger lands.".format(sc.fineSeconds)
                 else "Coarse: the whole bar is the whole song.",
                 color = p.textDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
             )
+            if (sc.stretch) {
+                VSpace(8)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Segmented(listOf("Forward", "Backward"), if (sc.stretchBack) 1 else 0, { onChange(sc.copy(stretchBack = it == 1)) })
+                }
+                VSpace(6)
+                Segmented(listOf("Vocoder", "Rubber Band"), sc.stretchEngine, { onChange(sc.copy(stretchEngine = it)) })
+                Text(
+                    if (sc.stretchEngine == 1) "Most natural, heavier. Above 8x: Vocoder."
+                    else "Light, exact stereo.",
+                    color = p.textDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
+                )
+                if (sc.stretchEngine == 1) {
+                    // Chain: slower than 0.6x, passes of about 0.71x each (steadier tones, softer attacks)
+                    val passes = if (sc.stretchChain) com.aquanode.music.fx.rubberbandPasses(sc.stretchSpeed) else 1
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PillButton("Chain", { onChange(sc.copy(stretchChain = !sc.stretchChain)) }, active = sc.stretchChain)
+                        Text(
+                            if (!sc.stretchChain) "One pass."
+                            else if (passes == 1) "Below 0.6x: passes of 0.6x to 0.9x."
+                            else "$passes passes of %.2fx.".format(Math.pow(sc.stretchSpeed.toDouble(), 1.0 / passes)),
+                            color = p.textDim, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                }
+            }
             VSpace(6)
             Row(verticalAlignment = Alignment.Top) {
-            if (!sc.fine) {
+            if (sc.stretch) {
+                // 0.05x .. 32x, as Inertia's travel; 1x a little to the left of the middle (double tap: 1x)
+                Knob("Stretch", com.aquanode.music.fx.stretchToNorm(sc.stretchSpeed), stretchText(sc.stretchSpeed),
+                    { n -> onChange(sc.copy(stretchSpeed = com.aquanode.music.fx.stretchFromNorm(n).let { v -> if (kotlin.math.abs(v - 1f) < 0.015f) 1f else v })) },
+                    { onChange(sc.copy(stretchSpeed = 1f)) })
+            } else if (!sc.fine) {
                 Knob("Inertia", sc.inertia,
                     com.aquanode.music.fx.inertiaTopSpeed(sc.inertia).let { v ->
                         if (sc.inertia < 0.005f) "Off" else if (v < 0.095f) "%.2fx".format(v) else "%.1fx".format(v)
                     },
                     { onChange(sc.copy(inertia = if (it < 0.01f) 0f else it)) }, { onChange(sc.copy(inertia = 0f)) })
             }
-            // Smooth, in both modes: 0 .. 2 s, finer near 0 (a square travel)
-            Knob("Smooth", kotlin.math.sqrt(sc.smooth / 2f),
+            // Smooth, in every mode but Rubber Band's: 0 .. 2 s, finer near 0 (a square travel)
+            if (!(sc.stretch && sc.stretchEngine == 1)) Knob("Smooth", kotlin.math.sqrt(sc.smooth / 2f),
                 if (sc.smooth < 0.005f) "Off" else if (sc.smooth < 1f) "${(sc.smooth * 1000f).safeRound()} ms" else "%.2f s".format(sc.smooth),
                 { n -> onChange(sc.copy(smooth = if (n < 0.02f) 0f else 2f * n * n)) }, { onChange(sc.copy(smooth = 0f)) })
-            if (sc.fine) {
+            if (sc.fine && !sc.stretch) {
                 // 0.1 .. 10 s on a log travel (finer steps where the spans are short), in 0.1 s steps
                 val norm = (kotlin.math.ln(sc.fineSeconds.coerceIn(0.1f, 10f) / 0.1f) / kotlin.math.ln(100f))
                 Knob("Bar Span", norm, "%.1f s".format(sc.fineSeconds),
@@ -297,6 +335,9 @@ private fun ScratchCard(sc: com.aquanode.music.fx.ScratchState, onChange: (com.a
         }
     }
 }
+
+/** a Stretch speed as the knob shows it */
+private fun stretchText(v: Float): String = if (v < 0.095f) "%.3fx".format(v) else if (v < 10f) "%.2fx".format(v) else "%.1fx".format(v)
 
 // ---- the Granulator at the playhead ---------------------------------------------------------------------
 @OptIn(ExperimentalLayoutApi::class)
@@ -340,6 +381,30 @@ private fun GranularCard(g: GranularState, onChange: (GranularState) -> Unit) {
                 Knob("Mix", g.mix, "${(g.mix * 100f).safeRound()} %",
                     { onChange(g.copy(mix = it)) }, { onChange(g.copy(mix = 1f)) })
             }
+        }
+    }
+}
+
+@Composable
+private fun LimiterCard(mode: Int, timeMs: Float, onMode: (Int) -> Unit, onTime: (Float) -> Unit) {
+    val p = LocalPalette.current
+    SectionCard {
+        CardTitle("Limiter")
+        Text(
+            when (mode) {
+                0 -> "Turns loud parts down smoothly, no crackle"
+                1 -> "Peaks are clipped directly, crackles when loud"
+                else -> "No Limits: This mode can get very loud and noisy"
+            },
+            color = p.textDim, fontSize = 12.sp,
+        )
+        // (the Time right beside the Mode)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ChoiceBox("Mode", listOf("Smooth", "Classic", "Off"), mode, onMode)
+            if (mode == 0) Knob(
+                "Time", com.aquanode.music.fx.limiterTimeToNorm(timeMs), "${timeMs.safeRound()} ms",
+                { onTime(com.aquanode.music.fx.limiterTimeFromNorm(it)) }, { onTime(com.aquanode.music.fx.LIMITER_TIME_DEFAULT) },
+            )
         }
     }
 }
@@ -529,6 +594,7 @@ private fun SlotCard(fx: FxChain, index: Int, s: SlotState, visible: Boolean, sl
             if (m.typeId == "fx.pitcheq") { VSpace(10); PitchKeys(fx, index, s) }
             if (m.typeId == "fx.beatstretcher") { VSpace(10); BeatStretcherLanes(fx, index, s) }
             if (m.typeId == "fx.splinefold") { VSpace(10); SplineEditor(fx, index, s) }
+            if (m.typeId == "fx.xyviewer") { VSpace(10); XYViewerEditor(fx, index, s, visible && !s.bypass) }
         }
         VSpace(10)
         Row(verticalAlignment = Alignment.CenterVertically) {

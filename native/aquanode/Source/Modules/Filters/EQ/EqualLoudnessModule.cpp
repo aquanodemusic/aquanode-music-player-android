@@ -23,6 +23,16 @@
 // The impulse response is minimum phase (no latency of its own, as an analogue
 // EQ), about 170 ms long; it is rebuilt when a knob moves. Save IR writes it as
 // a .wav (IR Forge and the Convolver load it). Latency: 64 samples (the blocks).
+// (Music 1.7.2) Until now it applied the whole contour against 1 kHz: +30 dB at 40 Hz and more, a bass
+// boost that drove everything into the limiter, whatever the knobs. But a song was mixed by ears that
+// already heard it through the contour, at the level it was mixed at. What changes when you listen
+// quieter is only the difference between the two contours: so it now applies the contour at the
+// Listening level less the one at the Mix Level (ISO 226: both in phon, Mix Level 80 by default), or
+// Measured's curve at Level less its loud one (100 %). At the Mix Level it is flat; at 50 phon against
+// 80, about +14 dB at 31.5 Hz, +9 dB at 100 Hz, +5 dB at 12.5 kHz - the old loudness button. Keep Level
+// (on by default) moves the whole curve so that the loudness stays about the same (the power gain over
+// 20 Hz - 20 kHz, weighted as ITU-R BS.1770's K-weighting hears it), rather than turned up by the bass.
+// ISO 226 is the default curve now.
 // Global. Input: Audio In. Output: Audio Out.
 //==============================================================================
 #include "../../Core/ModuleCore.h"
@@ -99,7 +109,7 @@ namespace loudness
 class EqualLoudnessModule final : public SynthModule, private juce::Thread
 {
 public:
-    enum P { pMode = 0, pPhon, pAmount, pRange, pSave, pCurve, pLevel };
+    enum P { pMode = 0, pPhon, pAmount, pRange, pSave, pCurve, pLevel, pReference, pKeep };
     static constexpr int kBlock = 64;
 
     EqualLoudnessModule() : juce::Thread ("Equal Loudness IR") {}
@@ -116,24 +126,28 @@ public:
         d.typeId = "filter.equalloudness";
         d.displayName = "Equal Loudness";
         d.searchKeywords = "fletcher munson equal loudness contour iso 226 phon convolution impulse response ir eq";
-        d.description = "An EQ from the ear's equal-loudness contours (the Fletcher-Munson curves, as ISO 226:2003 has them), "
-                        "convolved as an impulse response. Compensate raises the lows and highs the ear hears softer at that "
-                        "level, so all frequencies sound equally loud; Imitate the Ear lowers them, as the ear hears them. "
-                        "Curve: Measured (from two measured responses, Level from the quiet one to the loud one) or ISO 226 "
-                        "(Phon: the listening level - the curves flatten as it rises). Amount scales the curve (0 dB at 1 kHz), "
-                        "Range is the most it may raise or lower. Save IR writes the impulse response as a .wav.";
+        d.description = "Keeps a song's balance as it was mixed when you listen quieter: the ear hears the lows (and the "
+                        "very highs) softer at low levels (the equal-loudness contours, Fletcher-Munson, as ISO 226:2003 has "
+                        "them). Compensate raises what the ear loses between the Mix Level and your Listening level; Imitate "
+                        "the Ear lowers it, as a quiet listen sounds. Curve: ISO 226 (Listening and Mix Level in phon) or "
+                        "Measured (two measured responses, Level from the quiet one to the loud one: flat at 100 %). Amount "
+                        "scales it (0 dB at 1 kHz), Range is the most it may raise or lower, Keep Level holds the overall "
+                        "loudness about the same. Save IR writes the impulse response as a .wav.";
         d.section = ModuleSection::Filter;
         d.sidebarOrder = 30;
         d.sockets = { audioIn ("audioIn", "Audio In"), audioOut ("audioOut", "Audio Out") };
         d.params = {
             makeCombo ("mode", "Mode", { "Compensate", "Imitate the Ear" }, 0, 0, 2).noMod(),
-            makeRotary ("phon", "Phon", 20.0f, 90.0f, 60.0f, 0, "phon", false, 1.0f).noMod().visibleWhen ("curve", 1.0f),
+            makeRotary ("phon", "Listening", 20.0f, 90.0f, 50.0f, 0, "phon", false, 1.0f).noMod().visibleWhen ("curve", 1.0f),
             makeRotary ("amount", "Amount", 0.0f, 100.0f, 100.0f, 0, "%", false, 1.0f).noMod(),
             makeRotary ("range", "Range", 6.0f, 48.0f, 48.0f, 0, "dB", false, 1.0f).noMod(),
             makeButton ("saveIR", "Save IR", 1, 2),
             // (6.9.19) the measured curves; patches from 6.9.18 keep ISO 226
-            makeCombo ("curve", "Curve", { "Measured", "ISO 226" }, 0, 0, 2).noMod().whenMissing (1.0f),
-            makeRotary ("level", "Level", 0.0f, 100.0f, 0.0f, 0, "%", false, 1.0f).noMod().visibleWhen ("curve", 0.0f)
+            makeCombo ("curve", "Curve", { "Measured", "ISO 226" }, 1, 0, 2).noMod().whenMissing (1.0f),
+            makeRotary ("level", "Level", 0.0f, 100.0f, 0.0f, 0, "%", false, 1.0f).noMod().visibleWhen ("curve", 0.0f),
+            // (Music 1.7.2) the level the song was mixed at; and the overall loudness held
+            makeRotary ("reference", "Mix Level", 60.0f, 90.0f, 80.0f, 0, "phon", false, 1.0f).noMod().visibleWhen ("curve", 1.0f),
+            makeCombo ("keep", "Keep Level", { "Off", "On" }, 1, 0, 2).noMod()
         };
         return d;
     }
@@ -201,12 +215,13 @@ public:
         juce::AudioBuffer<float> buf (1, (int) ir.size());
         std::copy (ir.begin(), ir.end(), buf.getWritePointer (0));
         impulse::save (chooser, buf, sampleRate > 0.0 ? sampleRate : 48000.0,
-                       juce::String ("Equal Loudness ") + (currentKey().mode == 0 ? "Compensate " : "Ear ") + juce::String (juce::roundToInt (currentKey().phon)) + " phon",
+                       juce::String ("Equal Loudness ") + (currentKey().mode == 0 ? "Compensate " : "Ear ") + juce::String (juce::roundToInt (currentKey().phon)) + " phon of "
+                           + juce::String (juce::roundToInt (currentKey().reference)),
                        "Equal Loudness");
     }
 
-    // the curve the knobs ask for, in dB at hz (the card's view and the tests)
-    float curveDb (double hz) const { return (float) gainDb (currentKey(), hz); }
+    // the curve the knobs ask for, in dB at hz, Keep Level's move included (the card's view and the tests)
+    float curveDb (double hz) const { return (float) curveDbForTest (hz); }
     bool ready() const { return irReady.load(); }
 
     std::unique_ptr<juce::Component> createExtraContentComponent() override;
@@ -216,11 +231,11 @@ public:
 private:
     struct Key
     {
-        int mode { -1 }, curve { 0 };
-        float phon { 0 }, amount { 0 }, range { 0 }, level { 0 };
+        int mode { -1 }, curve { 0 }, keep { 0 };
+        float phon { 0 }, amount { 0 }, range { 0 }, level { 0 }, reference { 0 };
         double rate { 0 };
         bool operator== (const Key& o) const { return mode == o.mode && phon == o.phon && amount == o.amount && range == o.range && rate == o.rate
-                                                      && curve == o.curve && level == o.level; }
+                                                      && curve == o.curve && level == o.level && reference == o.reference && keep == o.keep; }
     };
     Key currentKey() const
     {
@@ -231,34 +246,58 @@ private:
         k.range = getParameterBase (pRange);
         k.curve = (int) std::lround (getParameterBase (pCurve));
         k.level = getParameterBase (pLevel);
+        k.reference = std::round (getParameterBase (pReference));
+        k.keep = (int) std::lround (getParameterBase (pKeep));
         k.rate = sampleRate > 0.0 ? sampleRate : 48000.0;
         return k;
     }
 
-public:
-    double curveDbForTest (double hz) const { return gainDb (currentKey(), hz); }
-private:
-    static double gainDb (const Key& k, double hz)
+    // (Music 1.7.2) the two contours a Key asks for, and Keep Level's move of the whole curve
+    struct Shape
     {
-        const double sign = k.mode == 1 ? -1.0 : 1.0;
-        double g;
-        if (k.curve == 0)
+        explicit Shape (const Key& key) : k (key), listen (key.phon), mix (key.reference)
         {
-            // (6.9.19) measured; Range a soft knee past three quarters of it
-            g = loudness::measuredAt (juce::jmax (1.0, hz), k.level * 0.01) * sign * k.amount * 0.01;
+            if (k.keep == 1)
+            {
+                // the power gain over 20 Hz - 20 kHz (even per octave), K-weighted (BS.1770: a high pass at
+                // about 38 Hz, +4 dB above about 1.5 kHz) - as loud as before, about
+                double num = 0.0, den = 0.0;
+                for (int i = 0; i < 240; ++i)
+                {
+                    const double hz = 20.0 * std::pow (1000.0, i / 239.0), f2 = hz * hz;
+                    const double w = (1.0 / (1.0 + std::pow (38.0 / hz, 4.0))) * (1.0 + 1.5119 * f2 / (f2 + 1500.0 * 1500.0));
+                    num += w * std::pow (10.0, 0.1 * gainDb (hz));
+                    den += w;
+                }
+                offset = juce::jlimit (-24.0, 6.0, -10.0 * std::log10 (juce::jmax (1.0e-9, num / den)));
+            }
+        }
+
+        // dB at hz, without Keep Level's move
+        double gainDb (double hz) const
+        {
+            const double sign = k.mode == 1 ? -1.0 : 1.0, f = juce::jmax (1.0, hz);
+            double g = k.curve == 0
+                ? loudness::measuredAt (f, k.level * 0.01) - loudness::measuredAt (f, 1.0)   // (against the loud one)
+                : listen.at (f) - mix.at (f);                                                // (against the Mix Level)
+            g *= sign * k.amount * 0.01;
+            // Range: a soft knee past three quarters of it
             const double knee = 0.75 * k.range, room = 0.25 * k.range, mag = std::abs (g);
             if (mag > knee) g = (g < 0.0 ? -1.0 : 1.0) * (knee + room * std::tanh ((mag - knee) / juce::jmax (0.5, room)));
+            if (g > 0.0 && hz < 20.0)   // (no boost of the infrasound: back to 0 dB by 10 Hz)
+                g *= juce::jlimit (0.0, 1.0, std::log2 (f / 10.0));
+            return g;
         }
-        else
-        {
-            const loudness::Contour c (k.phon);
-            g = c.at (juce::jmax (1.0, hz)) * sign * k.amount * 0.01;
-            g = k.range * std::tanh (g / juce::jmax (1.0f, k.range));
-        }
-        if (g > 0.0 && hz < 20.0)   // (no boost of the infrasound: back to 0 dB by 10 Hz)
-            g *= juce::jlimit (0.0, 1.0, std::log2 (juce::jmax (1.0, hz) / 10.0));
-        return g;
-    }
+        double at (double hz) const { return gainDb (hz) + offset; }
+
+        Key k;
+        loudness::Contour listen, mix;
+        double offset { 0.0 };
+    };
+
+public:
+    double curveDbForTest (double hz) const { return Shape (currentKey()).at (hz); }
+private:
 
     // a minimum-phase IR for the curve: log|H| -> real cepstrum -> folded -> exp -> IR
     static std::vector<float> makeIR (const Key& k)
@@ -267,13 +306,13 @@ private:
         const int len = juce::nextPowerOfTwo ((int) (rate * 0.17));   // (8192 at 48 kHz: down to about 10 Hz)
         const int order = juce::roundToInt (std::log2 ((double) len)) + 2;   // (4x the length: little cepstral aliasing)
         const int n = 1 << order, half = n / 2;
-        const loudness::Contour contour (k.phon);
+        const Shape shape (k);
         juce::dsp::FFT fft (order);
         std::vector<juce::dsp::Complex<float>> a ((size_t) n), b ((size_t) n);
         for (int i = 0; i <= half; ++i)
         {
             const double hz = (double) i * rate / (double) n;
-            const float lm = (float) (gainDb (k, hz) * 0.11512925465);   // dB -> natural log
+            const float lm = (float) (shape.at (hz) * 0.11512925465);   // dB -> natural log
             a[(size_t) i] = { lm, 0.0f };
             if (i > 0 && i < half) a[(size_t) (n - i)] = { lm, 0.0f };
         }

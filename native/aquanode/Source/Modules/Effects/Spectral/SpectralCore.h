@@ -189,7 +189,8 @@ public:
         }
         if (curveDirty.exchange (false, std::memory_order_relaxed))
         {
-            rebuildBinCurve();
+            if (curveParamOffset() >= 0)   // (a module without a drawn curve: -1)
+                rebuildBinCurve();
             curveChanged();
         }
     }
@@ -252,8 +253,15 @@ protected:
     virtual void spectralReset() {}
     virtual void curveChanged() {}
     virtual float dryWetAmount() const { return 1.0f; }
-    virtual int curveParamOffset() const = 0;   // index of "c0" in the param list
+    virtual int curveParamOffset() const = 0;   // index of "c0" in the param list (-1: no curve)
     virtual void fftSizeChanged() {}               // after a new size is set up (before reset)
+    // (Aquanode Music's XY Viewer) both channels' spectra of a frame at once, in place of
+    // processSpectrum: a module that answers true gets the left's and the right's bins together
+    virtual bool wantsStereoFrame() const { return false; }
+    virtual void processStereoSpectrum (std::complex<float>* left, std::complex<float>* right)
+    {
+        juce::ignoreUnused (left, right);
+    }
 
     // the live STFT: its size, hop and number of bins (fftSize / 2 + 1)
     int fftSize { 1024 }, hop { 256 }, numBins { 513 };
@@ -295,6 +303,27 @@ private:
 
     void doFrame()
     {
+        if (wantsStereoFrame())
+        {
+            // (one spectral input: the side's bins hold the right channel's)
+            assembleFrame (0, 0);
+            fft.forwardReal (frame, bins);
+            updateDisplay();
+            assembleFrame (0, 1);
+            fft.forwardReal (frame, sideBins);
+            processStereoSpectrum (bins, sideBins);
+            const float norm = 1.0f / 1.5f;
+            for (int c = 0; c < 2; ++c)
+            {
+                fft.inverseReal (c == 0 ? bins : sideBins, frame);
+                for (int i = 0; i < fftSize; ++i)
+                {
+                    const int idx = (ringPos + i) & kOutMask;
+                    outRing[c][(size_t) idx] += frame[i] * window[i] * norm;
+                }
+            }
+            return;
+        }
         for (int c = 0; c < 2; ++c)
         {
             if (spectralInputs > 1)

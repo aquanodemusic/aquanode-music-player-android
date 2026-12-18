@@ -2,6 +2,7 @@
 // across slots) and Record (what reaches slot 5, written to a FLAC file as it comes).
 #include "AppModules.h"
 #include "Modules/Shared/SafetyLimiter.h"
+#include "SmoothLimiter.h"
 #include <cstdio>
 #include <unistd.h>
 
@@ -241,16 +242,22 @@ public:
     {
         SynthModule::prepare (sr);
         limiter.prepare (sr);
+        classic.prepare (sr);
     }
-    void reset() override { limiter.reset(); }
+    void reset() override { limiter.reset(); classic.reset(); }
 
     void processSample (const StereoFrame* in, StereoFrame* out) override
     {
-        // the file gets the same safety as the speakers: what goes over 0.95 is turned down as at the
-        // output, never clipped hard by the file's format (what passes on is untouched: the output's
-        // own limiter follows)
+        // the file gets the same safety as the speakers: what goes over 0.95 is turned down smoothly as
+        // at the output (SmoothLimiter.h, 4 ms late), never clipped (what passes on is untouched: the
+        // output's own limiter follows)
         StereoFrame f = in[0];
-        limiter.process (f[0], f[1]);
+        const int lm = gLimiterMode.load (std::memory_order_relaxed);
+        if (lm != modeNow) { limiter.reset(); classic.reset(); modeNow = lm; }
+        if (const float tm = gLimiterTimeMs.load (std::memory_order_relaxed); tm != limiter.time()) limiter.setTime (tm);
+        if (lm == 1) classic.process (f[0], f[1]);
+        else if (lm == 0) limiter.process (f[0], f[1]);
+        else for (auto& v : f) v = std::isfinite (v) ? juce::jlimit (-1.0f, 1.0f, v) : 0.0f;   // (Off: the file's own full scale)
         Recorder::instance().push (f);
         out[0] = in[0];
     }
@@ -269,7 +276,9 @@ public:
     }
 
 private:
-    aquanode::SafetyLimiter limiter;
+    SmoothLimiter limiter;
+    aquanode::SafetyLimiter classic;
+    int modeNow { -1 };
 };
 
 AQUANODE_REGISTER_MODULE (RecordModule, RecordModule::descriptor)

@@ -104,12 +104,26 @@ FN (jint, viewerSpectrum) (JNIEnv* env, jclass, jint slot, jint what, jfloatArra
     return got;
 }
 
+FN (jint, xyData) (JNIEnv* env, jclass, jint slot, jfloatArray out)
+{
+    const jsize n = env->GetArrayLength (out);
+    std::vector<float> tmp ((size_t) n);
+    const int got = engine->xyData (slot, tmp.data(), (int) n);
+    if (got > 0)
+        env->SetFloatArrayRegion (out, 0, got, tmp.data());
+    return got;
+}
+
 FN (void, scratchBegin) (JNIEnv*, jclass, jdouble seconds) { engine->scratchBegin (seconds); }
 FN (void, scratchMove) (JNIEnv*, jclass, jdouble seconds) { engine->scratchMove (seconds); }
 FN (void, scratchEnd) (JNIEnv*, jclass) { engine->scratchEnd(); }
 FN (jboolean, isScratching) (JNIEnv*, jclass) { return engine->isScratching(); }
 FN (void, setScratchInertia) (JNIEnv*, jclass, jfloat amount) { engine->setScratchInertia (amount); }
 FN (void, setScratchSmooth) (JNIEnv*, jclass, jfloat seconds) { engine->setScratchSmooth (seconds); }
+FN (void, setLimiterMode) (JNIEnv*, jclass, jint mode) { engine->setLimiterMode (mode); }
+FN (void, setLimiterTime) (JNIEnv*, jclass, jfloat ms) { engine->setLimiterTime (ms); }
+FN (void, setStretchChain) (JNIEnv*, jclass, jboolean on) { engine->setStretchChain (on); }
+FN (void, setStretch) (JNIEnv*, jclass, jboolean on, jdouble speed, jboolean backwards, jint which) { engine->setStretch (on, speed, backwards, which); }
 
 FN (void, setLaneTarget) (JNIEnv*, jclass, jint lane, jint slot, jint param, jfloat depth) { engine->setLaneTarget (lane, slot, param, depth); }
 FN (void, rollLane) (JNIEnv*, jclass, jint slot, jint lane) { engine->rollLane (slot, lane); }

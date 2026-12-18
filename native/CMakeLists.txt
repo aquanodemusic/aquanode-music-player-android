@@ -201,6 +201,7 @@ set (ENGINE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Granular.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/QuickMp3.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Scrub.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/XYViewer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/AppStubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Ahead.cpp
     ${PLUGIN_SOURCES}

@@ -5,6 +5,11 @@
 #include "LanesAccess.h"
 #include "PluginModule.h"
 #include "Modules/Effects/Spectral/SineRetunerModule.h"
+#include "rubberband/RubberBandStretcher.h"
+#if JUCE_ANDROID
+ #include <sys/resource.h>
+#endif
+#include "XYViewer.h"
 
 namespace aqm
 {
@@ -145,11 +150,18 @@ Engine::Engine()
     tmpL.resize (8192);
     tmpR.resize (8192);
     scrub.prepare (48000.0);
+    // (the output prepares the engine only for another rate than this: at 48 kHz Stretch and the limiters
+    // start from here)
+    prepareStretch (48000.0);
+    limiter.prepare (48000.0);
+    classicLimiter.prepare (48000.0);
     decoder = std::thread ([this] { decoderLoop(); });
+    rbStart();
 }
 
 Engine::~Engine()
 {
+    rbStop();
     running.store (false);
     cmdCv.notify_all();
     if (decoder.joinable())
@@ -163,14 +175,18 @@ void Engine::prepare (double sr)
         std::lock_guard<std::mutex> lk (chainMutex);
         outRate.store (sr);
         limiter.prepare (sr);
+        classicLimiter.prepare (sr);
         for (auto& s : slots)
             if (s != nullptr)
                 prepareUnit (*s, sr);
     }
+    rbStop();   // (the chain made again for this rate when next wanted: its thread stopped meanwhile)
     {
         std::lock_guard<std::mutex> lk (fifoMutex);
         scrub.prepare (sr);
+        prepareStretch (sr);
     }
+    rbStart();
     resetResampler.store (true);
 }
 
@@ -208,6 +224,8 @@ void Engine::load (const juce::String& path, bool autoPlay)
 {
     scratchOn.store (false);
     awaitingSeek.store (false);
+    stretchSeekTo.store (0);   // (Stretch: the new song from its start)
+    stretchRead.store (0.0);
     loadState.store (1);
     playing.store (false);
     autoPlayOnReady.store (autoPlay);
@@ -232,6 +250,9 @@ void Engine::seek (double seconds)
 {
     const auto frame = (int64_t) juce::jmax (0.0, seconds * fileRate.load());
     posFrames.store (frame);
+    // (Stretch) it lands there
+    stretchSeekTo.store (juce::jmin (frame, juce::jmax ((int64_t) 0, fileLength.load() - 1)));
+    stretchRead.store ((double) frame);
     {
         std::lock_guard<std::mutex> lk (cmdMutex);
         pendingSeek = frame;
@@ -281,6 +302,7 @@ void Engine::setInterval (bool on, double start, double end)
     // the decoder already read past the (new) end while the song plays inside it, or a jump back
     // is still queued for an interval just switched off: read again from here
     const double len = (double) fileLength.load();
+    if (stretchOn.load()) return;   // (Stretch reads the song itself: it follows the interval as it is)
     if (! on && was && len > 0 && loadState.load() == 2 && markR.load() != markW.load())
         seek ((double) posFrames.load() / juce::jmax (1.0, fileRate.load()));
     if (on && len > 0 && loadState.load() == 2)
@@ -435,6 +457,630 @@ void Engine::renderScratch (float* outL, float* outR, int n)
     posFrames.store ((int64_t) sPos);
 }
 
+//==============================================================================
+// Stretch (Scratch's third mode): the song plays on by itself at a set speed, at its own pitch
+//==============================================================================
+// (under fifoMutex, or before the decoder runs) the vocoder with eight frames overlapping, and Rubber
+// Band's R3 stretcher (live, never a thread of its own; its pitch carries the Resample and the file's rate
+// to the output's). Its channels together (as mid and side): apart, R3 lets left and right drift apart in
+// phase and level, together it keeps the stereo (closely down to 0.5x, a little looser slower still)
+void Engine::prepareStretch (double sr)
+{
+    stretchVoc.prepare (sr, 8);
+    using RBS = RubberBand::RubberBandStretcher;
+    rubber = std::make_unique<RBS> ((size_t) sr, 2, RBS::OptionProcessRealTime | RBS::OptionEngineFiner
+                                                   | RBS::OptionChannelsTogether | RBS::OptionThreadingNever
+                                                   | RBS::OptionPitchHighConsistency);
+    rubber->setMaxProcessSize ((size_t) kStretchChunk);
+    for (auto* v : { &rbInL, &rbInR, &rbOutL, &rbOutR })
+        v->assign ((size_t) kStretchChunk, 0.0f);
+    rbRatio = rbPitch = 0.0;
+    stretchPending = true;
+    stretchRunning = -1;
+    // (the chain: made again at this rate when next wanted; its thread is stopped now, or not started)
+    for (auto& c : rbChain) c.reset();
+    rbChainRate = sr;
+}
+
+void Engine::setStretch (bool on, double speedX, bool backwards, int engine)
+{
+    stretchSpeed.store (juce::jlimit (0.05, 32.0, speedX));
+    stretchBack.store (backwards);
+    stretchEngine.store (juce::jlimit (0, 1, engine));
+    const bool was = stretchOn.exchange (on);
+    if (on && ! was)
+    {
+        // it goes on from where the song is (a jump from before, made playing plainly, is long done)
+        stretchSeekTo.store (-1);
+        stretchRead.store ((double) posFrames.load());
+        stretchLand.store (true);
+        cmdCv.notify_all();
+    }
+    else if (! on && was && loadState.load() == 2)
+    {
+        // back to plain playing, from where it is heard (quiet until the decoder is there)
+        awaitingSeek.store (true);
+        seek ((double) posFrames.load() / juce::jmax (1.0, fileRate.load()));
+    }
+}
+
+Engine::StretchPath Engine::stretchPath() const
+{
+    StretchPath sp;
+    sp.len = (double) fileLength.load();
+    sp.ls = std::floor (intervalStart.load() * sp.len);
+    sp.le = juce::jmin (sp.len, std::floor (intervalEnd.load() * sp.len));
+    // (as the decoder has it: an interval shorter than 20 ms is none)
+    sp.interval = intervalOn.load() && sp.le - sp.ls >= 0.02 * fileRate.load();
+    sp.repeat = loop.load();
+    return sp;
+}
+
+// Inside the Loop Interval the song goes round it (forwards from its end to its start, backwards from
+// its start to its end); outside it the song plays on into it. Forwards past the song's end: Repeat
+// begins it again, else it has ended. Backwards past the start: on from the end.
+double Engine::stepPath (const StretchPath& sp, double pos, double delta, bool& looped, bool& ended)
+{
+    const double len = sp.len;
+    if (len < 2.0) return 0.0;
+    double p = pos + delta;
+    if (delta >= 0.0)
+    {
+        if (sp.inside (pos) && p >= sp.le)
+            p = sp.ls + std::fmod (p - sp.le, sp.le - sp.ls);
+        else if (p >= len)
+        {
+            if (sp.repeat) { p = std::fmod (p - len, len); looped = true; }
+            else { p = len - 1.0; ended = true; }
+        }
+    }
+    else
+    {
+        if (sp.inside (pos) && p < sp.ls)
+            p = sp.le - std::fmod (sp.ls - p, sp.le - sp.ls);
+        else if (p < 0.0)
+            p = len - std::fmod (-p, len);
+        if (p >= len) p = len - 1.0;
+    }
+    return p;
+}
+
+// (audio thread) the song around pos is in the cache: Stretch may start there
+bool Engine::stretchCacheReady (double pos) const
+{
+    const double len = (double) fileLength.load();
+    auto has = [&] (double p)
+    {
+        const auto f = (int64_t) juce::jlimit (0.0, juce::jmax (0.0, len - 1.0), p);
+        const int64_t b = f / ScratchCache::kBlock;
+        return scratch.index[(size_t) (b % ScratchCache::kSlots)].load (std::memory_order_acquire) == b;
+    };
+    return has (pos) && has (pos - 12000.0) && has (pos + 12000.0);
+}
+
+// (decoder thread) the blocks Stretch reads: around where it reads now, then on along its way (through
+// the Loop Interval and round the song's ends), nearest first, a few at a time. Those on the way never
+// push out one around where it reads.
+void Engine::fillStretchBlocks (int& loaded)
+{
+    constexpr int64_t B = ScratchCache::kBlock;
+    const int64_t len = reader->lengthInSamples;
+    const int64_t blocks = (len + B - 1) / B;
+    const auto sp = stretchPath();
+    const int dir = stretchBack.load() ? -1 : 1;
+    const double pitch = juce::jlimit (0.25, 4.0, speed.load());
+    const double perSecond = stretchSpeed.load() * pitch * fileRate.load();
+    const double head = juce::jlimit (0.0, (double) juce::jmax ((int64_t) 0, len - 1), stretchRead.load());
+    const int64_t hb = (int64_t) head / B;
+    // ahead: about 1.5 s of listening (3 .. 48 blocks: the cache holds 128); around: the frames, and
+    // Smooth's slice
+    const int ahead = (int) juce::jlimit ((int64_t) 3, (int64_t) 48, (int64_t) (perSecond * 1.5 / (double) B) + 3);
+    const double slice = 0.5 * scratchSmooth.load() * outRate.load() * pitch * fileRate.load() / juce::jmax (1.0, outRate.load());
+    const int around = (int) juce::jlimit ((int64_t) 2, (int64_t) 30, (int64_t) (slice / (double) B) + 2);
+    juce::AudioBuffer<float> buf (2, (int) B);
+    loaded = 0;
+    auto want = [&] (int64_t b, bool onTheWay)
+    {
+        if (b < 0 || b >= blocks || loaded >= 6) return;
+        const auto slot = (size_t) (b % ScratchCache::kSlots);
+        const int64_t had = scratch.index[slot].load (std::memory_order_acquire);
+        if (had == b) return;
+        if (onTheWay && had >= 0 && std::abs (had - hb) <= around + 1) return;
+        scratch.index[slot].store (-1, std::memory_order_release);
+        const int n = (int) juce::jmin (B, len - b * B);
+        buf.clear();
+        reader->read (&buf, 0, n, b * B, true, true);
+        if (reader->numChannels == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
+        float* d = scratch.data.data() + slot * (size_t) B * 2;
+        const float* l = buf.getReadPointer (0);
+        const float* r = buf.getReadPointer (1);
+        for (int i = 0; i < (int) B; ++i)
+        {
+            d[2 * i]     = i < n ? l[i] : 0.0f;
+            d[2 * i + 1] = i < n ? r[i] : 0.0f;
+        }
+        scratch.index[slot].store (b, std::memory_order_release);
+        ++loaded;
+    };
+    want (hb, false);
+    for (int k = 1; k <= around && loaded < 6; ++k)
+    {
+        want (hb + dir * k, false);
+        want (hb - dir * k, false);
+    }
+    double p = head;
+    for (int k = 1; k <= ahead && loaded < 6; ++k)
+    {
+        bool looped = false, ended = false;
+        p = stepPath (sp, p, dir * (double) B, looped, ended);
+        if (ended) break;
+        const int64_t b = (int64_t) p / B;
+        want (b, true);
+        want (b - dir, true);
+    }
+}
+
+int Engine::rbPassesFor (double sx, int now)
+{
+    auto pass = [sx] (int k) { return std::pow (sx, 1.0 / (double) k); };
+    auto off = [&] (int k) { return std::abs (std::log (pass (k) / 0.7071)); };
+    auto fits = [&] (int k, double slack) { return pass (k) >= 0.6 - slack && pass (k) <= 0.9 + slack; };
+    if (sx >= 0.6) return now == 2 && sx < 0.62 ? 2 : 1;
+    int best = 0;
+    for (int k = 2; k <= kRbPasses; ++k)
+        if (fits (k, 0.0) && (best == 0 || off (k) < off (best))) best = k;
+    if (best == 0) return kRbPasses;   // (slower than 0.6x four times)
+    // (the passes running stay while they fit and are not much further from 0.71x)
+    if (now >= 2 && now <= kRbPasses && now != best && fits (now, 0.02) && off (now) < off (best) + 0.06) return now;
+    return best;
+}
+
+// (the chain's thread) one pass of the chain, as the one pass is made
+static std::unique_ptr<RubberBand::RubberBandStretcher> makeChainPass (double sr)
+{
+    using RBS = RubberBand::RubberBandStretcher;
+    auto c = std::make_unique<RBS> ((size_t) sr, 2, RBS::OptionProcessRealTime | RBS::OptionEngineFiner
+                                                   | RBS::OptionChannelsTogether | RBS::OptionThreadingNever
+                                                   | RBS::OptionPitchHighConsistency);
+    c->setMaxProcessSize ((size_t) Engine::kStretchChunkForChain);
+    return c;
+}
+
+// (audio thread) a landing for the chain's thread (or its rest: on false)
+void Engine::rbPost (bool on, double at, int dir, int passes)
+{
+    const uint32_t g = rbReq.load (std::memory_order_relaxed);   // (only the audio thread writes it)
+    rbReq.store (g + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence (std::memory_order_release);
+    rbReqOn.store (on, std::memory_order_relaxed);
+    rbReqAt.store (at, std::memory_order_relaxed);
+    rbReqDir.store (dir, std::memory_order_relaxed);
+    rbReqPasses.store (passes, std::memory_order_relaxed);
+    rbReq.store (g + 2, std::memory_order_release);
+    rbPosted = g + 2;
+    rbBlockPos = 0;
+}
+
+void Engine::rbStart()
+{
+    rbGenNow = rbReq.load();   // (what was asked before is landed again by the audio thread)
+    rbActive = false;
+    rbRun.store (true);
+    rbThread = std::thread ([this] { rbThreadLoop(); });
+}
+
+void Engine::rbStop()
+{
+    rbRun.store (false);
+    if (rbThread.joinable())
+        rbThread.join();
+}
+
+void Engine::rbThreadLoop()
+{
+   #if JUCE_ANDROID
+    setpriority (PRIO_PROCESS, 0, -16);   // (as Android's audio threads; where it is not allowed, as it was)
+   #endif
+    while (rbRun.load (std::memory_order_relaxed))
+    {
+        const uint32_t g = rbReq.load (std::memory_order_acquire);
+        if ((g & 1u) == 0 && g != rbGenNow)
+        {
+            const bool on = rbReqOn.load (std::memory_order_relaxed);
+            const double at = rbReqAt.load (std::memory_order_relaxed);
+            const int dir = rbReqDir.load (std::memory_order_relaxed), passes = rbReqPasses.load (std::memory_order_relaxed);
+            std::atomic_thread_fence (std::memory_order_acquire);
+            if (rbReq.load (std::memory_order_relaxed) != g) continue;   // (written again meanwhile)
+            rbGenNow = g;
+            rbActive = on;
+            if (on) rbLand (at, dir, passes);
+            continue;
+        }
+        if (! rbActive)
+        {
+            // (made ahead, one a round, while Rubber Band is chosen with Chain on: the first chained landing quick)
+            if (stretchOn.load (std::memory_order_relaxed) && stretchEngine.load (std::memory_order_relaxed) == 1
+                && stretchChain.load (std::memory_order_relaxed))
+                for (auto& c : rbChain)
+                    if (c == nullptr) { c = makeChainPass (rbChainRate); break; }
+            std::this_thread::sleep_for (std::chrono::milliseconds (2));
+            continue;
+        }
+        const uint32_t w = rbWrite.load (std::memory_order_relaxed);
+        if (w - rbRead.load (std::memory_order_acquire) >= kRbAhead) { std::this_thread::sleep_for (std::chrono::milliseconds (1)); continue; }
+        auto& b = rbRing[(size_t) (w % kRbRing)];
+        if (! rbMakeBlock (b)) { std::this_thread::sleep_for (std::chrono::milliseconds (1)); continue; }
+        b.gen = rbGenNow;
+        rbWrite.store (w + 1, std::memory_order_release);
+        if (b.ended) rbActive = false;
+    }
+}
+
+// (the chain's thread) the chain starts at `at`: every pass stretches as much (its own speed `each`), the
+// first also carrying the Resample and the file's rate to the output's. Each pass is fed the one before's
+// sound from before `at` as its start pad: the first so much earlier that every pass after it gets its
+// pad; each drops its own start delay - so what is heard is at `at` at once
+void Engine::rbLand (double at, int dir, int passes)
+{
+    const double sr = rbChainRate, fr = juce::jmax (1.0, fileRate.load());
+    const double pitch = juce::jlimit (0.25, 4.0, speed.load());
+    const double sx = juce::jlimit (0.05, 32.0, stretchSpeed.load (std::memory_order_relaxed));
+    rbcPasses = juce::jlimit (2, kRbPasses, passes);
+    rbcDir = dir;
+    rbcHeard = at;
+    if (rbcTmpL.empty())
+    {
+        for (auto* v : { &rbcTmpL, &rbcTmpR }) v->assign ((size_t) kStretchChunk, 0.0f);
+        for (int k = 0; k < kRbPasses; ++k)
+        {
+            rbcFeedL[(size_t) k].assign ((size_t) kStretchChunk, 0.0f);
+            rbcFeedR[(size_t) k].assign ((size_t) kStretchChunk, 0.0f);
+        }
+    }
+    const double each = std::pow (sx, 1.0 / (double) rbcPasses);
+    rbcPitch = pitch * fr / sr;
+    for (int k = 0; k < rbcPasses; ++k)
+    {
+        auto& c = rbChain[(size_t) k];
+        if (c == nullptr) c = makeChainPass (sr);
+        c->reset();
+        rbcRatio[(size_t) k] = k == 0 ? sr / (fr * pitch * each) : 1.0 / each;
+        c->setTimeRatio (rbcRatio[(size_t) k]);
+        c->setPitchScale (k == 0 ? rbcPitch : 1.0);
+        rbcDiscard[(size_t) k] = (int64_t) c->getStartDelay();
+    }
+    // the start pads, from the last pass back: each pass's input before `at`
+    double lead = 0.0;
+    for (int k = rbcPasses - 1; k >= 0; --k)
+        lead = (double) rbChain[(size_t) k]->getPreferredStartPad() + (k == rbcPasses - 1 ? 0.0 : lead / rbcRatio[(size_t) k]);
+    rbcPadLeft = (int64_t) std::lround (lead);
+    rbcIn = at - (double) (dir * rbcPadLeft);
+    rbcInputEnded = false;
+    stretchRead.store (rbcIn, std::memory_order_relaxed);
+}
+
+// (the chain's thread) pass k with `need` samples ready, its start delay dropped first: the first pass fed
+// the song (backwards: reversed) at the file's rate, one frame a sample, each next pass the sound of the one
+// before. False when it can't (the guard)
+bool Engine::rbFill (int k, int need, const StretchPath& sp)
+{
+    auto& rb = *rbChain[(size_t) k];
+    float* tmpPtr[2] = { rbcTmpL.data(), rbcTmpR.data() };
+    float* inPtr[2] = { rbcFeedL[(size_t) k].data(), rbcFeedR[(size_t) k].data() };
+    auto& discard = rbcDiscard[(size_t) k];
+    for (int guard = 0; guard < 400; ++guard)
+    {
+        const int avail = rb.available();
+        if (avail < 0) return false;
+        if (discard > 0 && avail > 0)
+        {
+            const int d = (int) juce::jmin ((int64_t) avail, discard, (int64_t) kStretchChunk);
+            rb.retrieve (tmpPtr, (size_t) d);
+            discard -= d;
+            continue;
+        }
+        if (discard <= 0 && avail >= need) return true;
+        const int m = (int) juce::jlimit ((size_t) 64, (size_t) kStretchChunk, rb.getSamplesRequired());
+        if (k == 0)
+        {
+            for (int i = 0; i < m; ++i)
+            {
+                float l = 0.0f, r = 0.0f;
+                if (! rbcInputEnded && rbcIn >= 0.0 && rbcIn < sp.len)
+                    scratch.frame ((int64_t) rbcIn, l, r);
+                inPtr[0][i] = l;
+                inPtr[1][i] = r;
+                if (rbcPadLeft > 0) { rbcIn += rbcDir; --rbcPadLeft; }
+                else if (! rbcInputEnded)
+                {
+                    bool lp = false, en = false;
+                    rbcIn = stepPath (sp, rbcIn, (double) rbcDir, lp, en);
+                    if (en) rbcInputEnded = true;
+                }
+            }
+        }
+        else
+        {
+            if (! rbFill (k - 1, m, sp)) return false;
+            rbChain[(size_t) (k - 1)]->retrieve (inPtr, (size_t) m);
+        }
+        rb.process (inPtr, (size_t) m, false);
+    }
+    return false;
+}
+
+// (the chain's thread) one block more from the chain's last pass, and where the song is heard at its end;
+// false when there is none yet
+bool Engine::rbMakeBlock (RbBlock& b)
+{
+    const double sr = rbChainRate, fr = juce::jmax (1.0, fileRate.load());
+    const double pitch = juce::jlimit (0.25, 4.0, speed.load());
+    const double sx = juce::jlimit (0.05, 32.0, stretchSpeed.load (std::memory_order_relaxed));
+    const auto sp = stretchPath();
+    if (sp.len < 2.0) return false;
+    const double each = std::pow (sx, 1.0 / (double) rbcPasses), wantPitch = pitch * fr / sr;
+    for (int k = 0; k < rbcPasses; ++k)
+    {
+        const double want = k == 0 ? sr / (fr * pitch * each) : 1.0 / each;
+        if (want != rbcRatio[(size_t) k]) { rbChain[(size_t) k]->setTimeRatio (want); rbcRatio[(size_t) k] = want; }
+    }
+    if (wantPitch != rbcPitch) { rbChain[0]->setPitchScale (wantPitch); rbcPitch = wantPitch; }
+    const int last = rbcPasses - 1;
+    rbFill (last, RbBlock::kLen, sp);
+    stretchRead.store (rbcIn, std::memory_order_relaxed);
+    const int avail = rbChain[(size_t) last]->available();
+    if (rbcDiscard[(size_t) last] > 0 || avail <= 0) return false;
+    float* out[2] = { b.l, b.r };
+    const int got = (int) rbChain[(size_t) last]->retrieve (out, (size_t) juce::jmin (RbBlock::kLen, avail));
+    if (got <= 0) return false;
+    bool looped = false, ended = false;
+    rbcHeard = stepPath (sp, rbcHeard, (double) rbcDir * sx * pitch * (fr / sr) * (double) got, looped, ended);
+    b.len = got;
+    b.heard = rbcHeard;
+    b.looped = looped;
+    b.ended = ended;
+    return true;
+}
+
+// (audio thread) Stretch starts at `at`: the vocoder from nothing, Rubber Band fed the song just before
+// it (behind it, the way it goes) and its first samples, its start delay, dropped - so what is heard is
+// at `at` at once
+void Engine::landStretch (double at, int engine, int dir, double pitch, double sx)
+{
+    tHead = tHeard = at;
+    stretchLead = 0.0;
+    headHist.fill (at);
+    headHistPos = 0;
+    stretchRunning = engine;
+    stretchDirNow = dir;
+    stretchAtEnd = false;
+    if (engine == 0)
+    {
+        stretchVoc.restart();
+        rbRest();
+    }
+    else if ((rbPassesPosted = stretchChain.load (std::memory_order_relaxed) ? rbPassesFor (sx, rbPassesPosted) : 1) > 1)
+    {
+        // chained: on its thread, from `at`; heard from its first block
+        rbPost (true, at, dir, rbPassesPosted);
+        rbChainOn = true;
+        rbWaiting = true;
+    }
+    else
+    {
+        rbRest();
+        const double sr = juce::jmax (8000.0, outRate.load()), fr = juce::jmax (1.0, fileRate.load());
+        rubber->reset();
+        rbRatio = sr / (fr * sx * pitch);
+        rbPitch = pitch * fr / sr;
+        rubber->setTimeRatio (rbRatio);
+        rubber->setPitchScale (rbPitch);
+        rbPadLeft = (int64_t) rubber->getPreferredStartPad();
+        rbDiscard = (int64_t) rubber->getStartDelay();
+        rbIn = at - (double) (dir * rbPadLeft);
+        rbInputEnded = false;
+    }
+    declick = 0.0f;
+}
+
+void Engine::renderStretch (float* outL, float* outR, int n)
+{
+    const double sr = juce::jmax (8000.0, outRate.load()), fr = juce::jmax (1.0, fileRate.load());
+    const double ratio = fr / sr;                    // file frames per output sample at the normal speed
+    const double pitch = juce::jlimit (0.25, 4.0, speed.load());   // the Resample, before
+    const double sx = juce::jlimit (0.05, 32.0, stretchSpeed.load (std::memory_order_relaxed));
+    const int dir = stretchBack.load (std::memory_order_relaxed) ? -1 : 1;
+    // Rubber Band hands over to the vocoder above 8x the song's speed (R3 that fast needs more than a phone
+    // has to give; the two sound alike there), and takes over again below 7x
+    const double tempo = sx * pitch;
+    int engine = stretchEngine.load (std::memory_order_relaxed);
+    if (engine == 1 && (tempo > 8.0 || (stretchRunning == 0 && tempo > 7.0))) engine = 0;
+    const auto sp = stretchPath();
+    auto quiet = [&]
+    {
+        std::fill (outL, outL + n, 0.0f);
+        std::fill (outR, outR + n, 0.0f);
+    };
+    if (sp.len < 2.0 || rubber == nullptr) { quiet(); return; }
+    // (Rubber Band) the passes this speed takes: another count lands again where it is heard
+    const int passesWanted = engine == 1 && stretchChain.load (std::memory_order_relaxed) ? rbPassesFor (sx, rbPassesPosted) : 1;
+
+    // where it starts again: a jump; or from where it is heard, when it starts at all, another engine
+    // takes over, or Rubber Band turns round
+    const int64_t jump = stretchSeekTo.exchange (-1);
+    const bool landAgain = stretchLand.exchange (false);
+    if (jump >= 0)
+    {
+        stretchPending = true;
+        stretchLandAt = juce::jlimit (0.0, sp.len - 1.0, (double) jump);
+    }
+    else if (! wasStretching || landAgain || engine != stretchRunning
+             || (engine == 1 && (dir != stretchDirNow || passesWanted != rbPassesPosted)))
+    {
+        // (while it waits for the decoder, posFrames already says where it will start)
+        stretchPending = true;
+        stretchLandAt = juce::jlimit (0.0, sp.len - 1.0, (double) posFrames.load());
+    }
+    wasStretching = true;
+    if (stretchPending)
+    {
+        stretchRead.store (stretchLandAt);
+        if (! stretchCacheReady (stretchLandAt))
+        {
+            // (the decoder is reading it in)
+            quiet();
+            posFrames.store ((int64_t) stretchLandAt);
+            return;
+        }
+        landStretch (stretchLandAt, engine, dir, pitch, sx);
+        stretchPending = false;
+    }
+    if (stretchAtEnd)
+    {
+        // ran out (no Repeat): played again, it ends again (as the plain way does)
+        quiet();
+        if (playing.load()) { playing.store (false); endCount.fetch_add (1); }
+        return;
+    }
+
+    bool looped = false, ended = false;
+    if (engine == 0)
+    {
+        // the vocoder: one frame each hop, read where the song is now, the song moving on by speed x
+        // stretch; each frame read at the Resample's speed (its pitch)
+        const double slow = sx * pitch * ratio * (double) stretchVoc.hopSize();
+        const double unity = pitch * ratio * (double) stretchVoc.hopSize();   // the (resampled) song's own speed
+        stretchVoc.setSmooth ((double) scratchSmooth.load (std::memory_order_relaxed));
+        // the slower, the looser the noise's phases: not at all from 0.9x up, fully from 0.3x down
+        stretchVoc.setStretchCare (true, (float) juce::jlimit (0.0, 1.0, (0.9 - sx) / 0.6));
+        bool insideNow = sp.inside (tHead);
+        auto frameAt = [&] (double f, float& l, float& r)
+        {
+            // round the Loop Interval's seam, and round the song's ends the way it goes
+            if (insideNow)
+            {
+                const double span = sp.le - sp.ls;
+                if (f >= sp.le) f -= span;
+                else if (f < sp.ls) f += span;
+            }
+            else if (dir < 0 && f < 0.0) f += sp.len;
+            else if (dir > 0 && sp.repeat && f >= sp.len) f -= sp.len;
+            scratch.at (f, l, r);
+        };
+        auto next = [&]() -> double
+        {
+            const double now = tHead;
+            insideNow = sp.inside (now);
+            headHist[(size_t) headHistPos] = now;
+            headHistPos = (headHistPos + 1) & 15;
+            // an attack passes at the song's own speed (one hit, not a flam); the time it got ahead is
+            // made up after it, a little slower than the speed set, so the playhead keeps its pace
+            double step = slow;
+            if (sx < 0.9 && stretchVoc.passingAttack()) { step = unity; stretchLead += unity - slow; }
+            else if (stretchLead > 0.0)
+            {
+                const double cut = juce::jmin (stretchLead, 0.75 * slow);
+                step = slow - cut;
+                stretchLead -= cut;
+            }
+            stretchVoc.setAttackRoom (stretchLead < 0.5 * stretchVoc.frameSize() * pitch * ratio);
+            if (! ended)
+                tHead = stepPath (sp, tHead, (double) dir * step, looped, ended);
+            return now;
+        };
+        stretchVoc.render (outL, outR, n, ratio * pitch, frameAt, next);
+        // heard now: the frame centred on now was read overlap / 2 hops ago
+        tHeard = headHist[(size_t) ((headHistPos - 1 - stretchVoc.overlapFactor() / 2) & 15)];
+        stretchRead.store (tHead, std::memory_order_relaxed);
+    }
+    else if (rbPassesPosted > 1)
+    {
+        // Rubber Band, chained: its thread made the sound ahead; taken from there, heard where each block
+        // says (until the first, where it landed)
+        int filled = 0;
+        while (filled < n)
+        {
+            const uint32_t r = rbRead.load (std::memory_order_relaxed);
+            if (r == rbWrite.load (std::memory_order_acquire)) break;
+            const auto& b = rbRing[(size_t) (r % kRbRing)];
+            if (b.gen != rbPosted) { rbRead.store (r + 1, std::memory_order_release); rbBlockPos = 0; continue; }
+            const int take = juce::jmin (n - filled, b.len - rbBlockPos);
+            std::copy (b.l + rbBlockPos, b.l + rbBlockPos + take, outL + filled);
+            std::copy (b.r + rbBlockPos, b.r + rbBlockPos + take, outR + filled);
+            filled += take;
+            rbBlockPos += take;
+            if (rbBlockPos >= b.len)
+            {
+                tHeard = b.heard;
+                looped = looped || b.looped;
+                const bool end = b.ended;
+                rbRead.store (r + 1, std::memory_order_release);
+                rbBlockPos = 0;
+                if (end) { ended = true; break; }
+            }
+        }
+        for (int i = filled; i < n; ++i) { outL[i] = 0.0f; outR[i] = 0.0f; }
+        // (it fades in from its first sound, not from the landing)
+        if (rbWaiting) { if (filled > 0) rbWaiting = false; else declick = 0.0f; }
+    }
+    else
+    {
+        // Rubber Band: fed the song (backwards: reversed) at the file's rate, one frame a sample; its
+        // time ratio makes the tempo speed x stretch, its pitch the Resample's (and the file's rate the
+        // output's)
+        const double wantRatio = sr / (fr * sx * pitch), wantPitch = pitch * fr / sr;
+        if (wantRatio != rbRatio) { rubber->setTimeRatio (wantRatio); rbRatio = wantRatio; }
+        if (wantPitch != rbPitch) { rubber->setPitchScale (wantPitch); rbPitch = wantPitch; }
+        float* inPtr[2] = { rbInL.data(), rbInR.data() };
+        float* tmpPtr[2] = { rbOutL.data(), rbOutR.data() };
+        int guard = 0;
+        while (guard++ < 400)
+        {
+            const int avail = rubber->available();
+            if (avail < 0) break;
+            if (rbDiscard > 0 && avail > 0)
+            {
+                const int d = (int) juce::jmin ((int64_t) avail, rbDiscard, (int64_t) kStretchChunk);
+                rubber->retrieve (tmpPtr, (size_t) d);
+                rbDiscard -= d;
+                continue;
+            }
+            if (rbDiscard <= 0 && avail >= n) break;
+            const int m = (int) juce::jlimit ((size_t) 64, (size_t) kStretchChunk, rubber->getSamplesRequired());
+            for (int i = 0; i < m; ++i)
+            {
+                float l = 0.0f, r = 0.0f;
+                if (! rbInputEnded && rbIn >= 0.0 && rbIn < sp.len)
+                    scratch.frame ((int64_t) rbIn, l, r);
+                rbInL[(size_t) i] = l;
+                rbInR[(size_t) i] = r;
+                if (rbPadLeft > 0) { rbIn += dir; --rbPadLeft; }
+                else if (! rbInputEnded)
+                {
+                    bool lp = false, en = false;
+                    rbIn = stepPath (sp, rbIn, (double) dir, lp, en);
+                    if (en) rbInputEnded = true;
+                }
+            }
+            rubber->process (inPtr, (size_t) m, false);
+        }
+        const int avail = juce::jmax (0, rubber->available());
+        const int got = rbDiscard > 0 ? 0 : (int) rubber->retrieve (std::array<float*, 2> { outL, outR }.data(), (size_t) juce::jmin (n, avail));
+        for (int i = got; i < n; ++i) { outL[i] = 0.0f; outR[i] = 0.0f; }
+        // heard now: on by what was heard
+        tHeard = stepPath (sp, tHeard, (double) dir * sx * pitch * ratio * (double) n, looped, ended);
+        stretchRead.store (rbIn, std::memory_order_relaxed);
+    }
+    if (looped) loopCount.fetch_add (1);
+    if (ended)
+    {
+        stretchAtEnd = true;
+        playing.store (false);
+        endCount.fetch_add (1);
+    }
+    posFrames.store ((int64_t) tHeard);
+}
+
 void Engine::flushLocked (int64_t startFrame)
 {
     fifo.clear();
@@ -451,7 +1097,8 @@ void Engine::flushLocked (int64_t startFrame)
 void Engine::decoderLoop()
 {
     constexpr int kChunk = 4096;
-    juce::AudioBuffer<float> buf (2, kChunk);
+    juce::AudioBuffer<float> buf (2, kChunk), leadIn (2, kChunk);
+    int stretchLoaded = 1;   // (Stretch) blocks read last time round: none, and it rests a little longer
 
     while (running.load())
     {
@@ -461,10 +1108,14 @@ void Engine::decoderLoop()
         {
             std::unique_lock<std::mutex> lk (cmdMutex);
             const bool scratching = scratchOn.load() && reader != nullptr;
+            const bool stretching = stretchOn.load() && reader != nullptr;
             const bool wantsFill = reader != nullptr && ! eof.load() && fifo.freeSpace() >= kChunk
                                    && fifo.available() < decoderLookahead();
             if (scratching)
                 cmdCv.wait_for (lk, std::chrono::milliseconds (2),
+                                [this] { return pendingLoad || pendingSeek >= 0 || ! running.load(); });
+            else if (stretching)
+                cmdCv.wait_for (lk, std::chrono::milliseconds (stretchLoaded > 0 ? 1 : 8),
                                 [this] { return pendingLoad || pendingSeek >= 0 || ! running.load(); });
             else if (! wantsFill)
                 cmdCv.wait_for (lk, std::chrono::milliseconds (15),
@@ -527,6 +1178,12 @@ void Engine::decoderLoop()
             fillScratchBlocks();
             continue;
         }
+        // Stretch: around where it reads, and on the way it goes
+        if (stretchOn.load() && reader != nullptr && ! doLoad)
+        {
+            fillStretchBlocks (stretchLoaded);
+            continue;
+        }
 
         // fill
         int rounds = 0;
@@ -556,10 +1213,35 @@ void Engine::decoderLoop()
             const bool inside = ion && le - ls >= (int64_t) (0.02 * reader->sampleRate) && readerPos >= ls && readerPos < le;
             int n = (int) juce::jmin ((int64_t) kChunk, len - readerPos);
             if (inside) n = (int) juce::jmin ((int64_t) n, le - readerPos);
+            // the seam round the interval: its last 8 ms fade into the song just before its start (so at
+            // its end the sound is already the start's: no click, wherever the ends are); a chunk stops
+            // short of the fade, so the fade comes whole in the next one
+            const int64_t fadeLen = inside ? juce::jmin ((int64_t) (0.008 * reader->sampleRate), (le - ls) / 2, ls, (int64_t) kChunk) : 0;
+            if (fadeLen > 0 && readerPos < le - fadeLen && readerPos + n > le - fadeLen)
+                n = (int) (le - fadeLen - readerPos);
             buf.clear();
             reader->read (&buf, 0, n, readerPos, true, true);
             if (reader->numChannels == 1)
                 buf.copyFrom (1, 0, buf, 0, 0, n);
+            if (fadeLen > 0 && readerPos + n >= le)
+            {
+                const int xf = (int) juce::jmin ((int64_t) n, fadeLen);
+                const int from = n - xf;
+                leadIn.clear();
+                reader->read (&leadIn, 0, xf, ls - xf, true, true);
+                if (reader->numChannels == 1)
+                    leadIn.copyFrom (1, 0, leadIn, 0, 0, xf);
+                for (int c = 0; c < 2; ++c)
+                {
+                    float* d = buf.getWritePointer (c) + from;
+                    const float* in = leadIn.getReadPointer (c);
+                    for (int i = 0; i < xf; ++i)
+                    {
+                        const float w = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * ((float) i + 0.5f) / (float) xf);
+                        d[i] = d[i] * (1.0f - w) + in[i] * w;
+                    }
+                }
+            }
             fifo.push (buf.getReadPointer (0), buf.getReadPointer (1), n);
             readerPos += n;
             if (inside && readerPos >= le)
@@ -610,6 +1292,8 @@ void Engine::render (float* outL, float* outR, int n)
     const bool want = playing.load() || scratching;
     if (! want && fade <= 0.0f)
     {
+        wasStretching = false;   // (Stretch starts afresh when it plays again)
+        rbRest();
         std::fill (outL, outL + n, 0.0f);
         std::fill (outR, outR + n, 0.0f);
         return;
@@ -627,7 +1311,15 @@ void Engine::render (float* outL, float* outR, int n)
         {
             if (! wasScratching) declick = 0.0f;
             wasScratching = true;
+            wasStretching = false;
+            rbRest();
             renderScratch (outL, outR, n);
+        }
+        else if (stretchOn.load())
+        {
+            // Stretch: the song on by itself at its speed (it starts again where the hand let go)
+            wasScratching = false;
+            renderStretch (outL, outR, n);
         }
         else if (awaitingSeek.load() || wasScratching)
         {
@@ -639,6 +1331,8 @@ void Engine::render (float* outL, float* outR, int n)
         }
         else
         {
+            wasStretching = false;
+            rbRest();
             if (resetResampler.exchange (false))
                 resampler.reset();
             if (resetGranular.exchange (false))
@@ -802,14 +1496,26 @@ void Engine::render (float* outL, float* outR, int n)
     // ---- fade (play / pause without clicks) and the output's safety ------------------------
     const float target = want ? 1.0f : 0.0f;
     const float stepF = 1.0f / (0.012f * (float) juce::jmax (8000.0, outRate.load()));
+    const int lm = gLimiterMode.load (std::memory_order_relaxed);
+    if (lm != limiterNow)
+    {
+        // (the other one starts from nothing)
+        limiter.reset();
+        classicLimiter.reset();
+        limiterNow = lm;
+    }
+    if (const float tm = gLimiterTimeMs.load (std::memory_order_relaxed); tm != limiter.time())
+        limiter.setTime (tm);
     for (int i = 0; i < n; ++i)
     {
         if (fade < target) fade = juce::jmin (target, fade + stepF);
         else if (fade > target) fade = juce::jmax (target, fade - stepF);
         float l = outL[i] * fade, r = outR[i] * fade;
-        limiter.process (l, r);
-        outL[i] = juce::jlimit (-1.0f, 1.0f, l);
-        outR[i] = juce::jlimit (-1.0f, 1.0f, r);
+        if (lm == 1) classicLimiter.process (l, r);
+        else if (lm == 0) limiter.process (l, r);
+        // (Off: nothing but this clip at full scale)
+        outL[i] = std::isfinite (l) ? juce::jlimit (-1.0f, 1.0f, l) : 0.0f;
+        outR[i] = std::isfinite (r) ? juce::jlimit (-1.0f, 1.0f, r) : 0.0f;
     }
 
     // the bars' copy of what is heard (only while they are on)
@@ -1181,6 +1887,15 @@ int Engine::viewerData (int slot, int what, float* out, int maxN)
     if (what != 1) v.lastRead = now;
     spectrumColumn (samples.data(), order, outRate.load(), out, maxN, o);
     return maxN;
+}
+
+int Engine::xyData (int slot, float* out, int maxN)
+{
+    std::lock_guard<std::mutex> ui (uiMutex);
+    if (slot < 0 || slot >= kNumSlots || slots[(size_t) slot] == nullptr || slots[(size_t) slot]->mod == nullptr
+        || slots[(size_t) slot]->typeId != "fx.xyviewer" || maxN <= 0)
+        return 0;
+    return static_cast<XYViewerModule*> (slots[(size_t) slot]->mod.get())->displayData (out, maxN);
 }
 
 int Engine::viewerSpectrum (int slot, int what, float* out, int maxN, double loHz, double hiHz, int order, int flags, int columns)

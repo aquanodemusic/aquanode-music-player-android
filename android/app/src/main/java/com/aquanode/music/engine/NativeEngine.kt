@@ -52,6 +52,10 @@ object NativeEngine {
     @JvmStatic external fun viewerSpectrum(slot: Int, what: Int, out: FloatArray, points: Int, loHz: Double, hiHz: Double,
                                            order: Int, flags: Int, columns: Int): Int
 
+    /** the XY Filter's picture: [mode, bins, trace points, bins x (u, v, dB, gain), trace x (u, v)], u and v
+     *  0..1 (v up); returns the number of values written */
+    @JvmStatic external fun xyData(slot: Int, out: FloatArray): Int
+
     /** Scratch: a finger holds the song like a record (seconds into the song) */
     @JvmStatic external fun scratchBegin(seconds: Double)
     @JvmStatic external fun scratchMove(seconds: Double)
@@ -62,6 +66,16 @@ object NativeEngine {
     @JvmStatic external fun setScratchInertia(amount: Float)
     /** Smooth: the scrub hears a slice of the song this long (0 .. 2 s), blended */
     @JvmStatic external fun setScratchSmooth(seconds: Float)
+    /** Scratch's Stretch mode: the song plays on by itself at speed (0.05 .. 32) times its speed - after the
+     *  Resample - at its own pitch, forwards or backwards; engine 0 the vocoder, 1 Rubber Band (R3) */
+    @JvmStatic external fun setStretch(on: Boolean, speed: Double, backwards: Boolean, engine: Int)
+    /** (Rubber Band) slower than 0.6x, a chain of two to four passes of about 0.71x each */
+    @JvmStatic external fun setStretchChain(on: Boolean)
+    /** the output's limiter (and the recorder's): 0 Smooth (turns the sound down ahead of a peak), 1 Classic
+     *  (1.7.1's: clips the peaks at once, which crackles), 2 Off */
+    @JvmStatic external fun setLimiterMode(mode: Int)
+    /** Smooth's Time (ms, 1 - 5000): how long it takes to come back up */
+    @JvmStatic external fun setLimiterTime(ms: Float)
     /** the piano Spectrogram's notes ahead: the playing song (and each one loaded after) read whole once more */
     @JvmStatic external fun setAhead(on: Boolean)
     /** MP3s opened with QuickMp3 (quick jumps) or JUCE's own reader, from the next song loaded */

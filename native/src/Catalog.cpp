@@ -134,6 +134,7 @@ const std::vector<CatalogEntry>& catalog()
         { "view.waveform",       "Viewers",            "", "" },
         { "view.periodogram",    "Viewers",            "", "" },
         { "view.spectrogram",    "Viewers",            "", "" },
+        { "fx.xyviewer",         "Viewers",            "mode mirror", "" },
     };
     return list;
 }
@@ -247,6 +248,7 @@ const char* catalogBlurb (const juce::String& typeId)
         { "view.waveform", "Oscilloscope" },
         { "view.periodogram", "Spectrum, plain or reassigned" },
         { "view.spectrogram", "Rolling spectrum over time" },
+        { "fx.xyviewer", "Stereo picture; only the region drawn is heard" },
         { "filter.belleq", "Graphic EQ with 3 bells to drag" },
         { "filter.graphic7", "Graphic EQ with 7 filters to drag" },
         { "filter.resonance", "Finds and cuts ringing resonances" },

@@ -54,14 +54,54 @@ data class GranularState(
 )
 
 /** Scratch: the song glides after the finger on the playhead and freezes where it has caught up.
- *  Coarse: the bar is the whole song. Fine: the bar is fineSeconds (0.1 .. 10 s) from where the finger lands. */
+ *  Coarse: the bar is the whole song. Fine: the bar is fineSeconds (0.1 .. 10 s) from where the finger lands.
+ *  Stretch: no finger - the song plays on by itself at stretchSpeed (0.05 .. 32) times its speed, at its own
+ *  pitch, forwards or backwards (after the Resample: its pitch, and its tempo times this); the bar is the
+ *  plain bar. stretchEngine 0: the vocoder, 1: Rubber Band. */
 data class ScratchState(
     val on: Boolean = false,
     val fine: Boolean = false,
     val fineSeconds: Float = 3f,
     val inertia: Float = 0f,     // Coarse: 0 (off) .. 1, a top speed for the glide
     val smooth: Float = 0f,      // 0 (one moment) .. 2 s: the slice of the song the scrub and its freeze blend
-)
+    val stretch: Boolean = false,
+    val stretchSpeed: Float = 1f,
+    val stretchBack: Boolean = false,
+    val stretchEngine: Int = 0,
+    val stretchChain: Boolean = true,   // (Rubber Band) slower than 0.6x, a chain of passes (rubberbandPasses)
+) {
+    /** the finger moves the song (Coarse, Fine); in Stretch it plays by itself and the bar jumps as without Scratch */
+    val byHand get() = on && !stretch
+}
+
+const val LIMITER_TIME_MIN = 1f
+const val LIMITER_TIME_MAX = 5000f
+const val LIMITER_TIME_DEFAULT = 150f
+
+/** the limiter's Time knob: 1 ms - 5 s on a log scale */
+fun limiterTimeFromNorm(n: Float): Float =
+    (LIMITER_TIME_MIN * Math.pow((LIMITER_TIME_MAX / LIMITER_TIME_MIN).toDouble(), n.coerceIn(0f, 1f).toDouble()).toFloat())
+fun limiterTimeToNorm(ms: Float): Float =
+    (Math.log((ms / LIMITER_TIME_MIN).toDouble()) / Math.log((LIMITER_TIME_MAX / LIMITER_TIME_MIN).toDouble())).toFloat().coerceIn(0f, 1f)
+
+/** (Rubber Band, Chain on) the passes a Stretch speed takes, as the engine has it: one from 0.6x up;
+ *  slower, each pass between 0.6x and 0.9x and as near 0.71x as that allows, four at most */
+fun rubberbandPasses(speed: Float): Int {
+    if (speed >= 0.6f) return 1
+    var best = 0
+    var bestOff = 0.0
+    for (k in 2..4) {
+        val pass = Math.pow(speed.toDouble(), 1.0 / k)
+        if (pass < 0.6 || pass > 0.9) continue
+        val off = kotlin.math.abs(kotlin.math.ln(pass / 0.7071))
+        if (best == 0 || off < bestOff) { best = k; bestOff = off }
+    }
+    return if (best == 0) 4 else best
+}
+
+/** the Stretch knob: 0.05x .. 32x on the Inertia's travel (in octaves), slow on the left */
+fun stretchFromNorm(n: Float): Float = (0.05 * Math.pow(32.0 / 0.05, n.coerceIn(0f, 1f).toDouble())).toFloat()
+fun stretchToNorm(v: Float): Float = (kotlin.math.ln(v.coerceIn(0.05f, 32f) / 0.05f) / kotlin.math.ln(32f / 0.05f))
 
 /** the glide's top speed (times the normal) at an Inertia, as the engine has it */
 fun inertiaTopSpeed(inertia: Float): Float = 32f * Math.pow(0.05 / 32.0, inertia.toDouble()).toFloat()
@@ -114,6 +154,7 @@ class FxChain(context: Context) {
         _lookahead.value = on
         if (on) {
             onScratchOff?.invoke()
+            runCatching { NativeEngine.setStretch(false, 1.0, false, 0) }
             NativeEngine.setMasterBypass(true)
             _granular.value.let { g -> NativeEngine.setGranular(false, g.sizeMs, g.density, g.sprayMs, g.scan, g.pitch, g.pitchSpread, g.stereo, g.reverse, g.mix) }
             _interval.value.let { iv -> NativeEngine.setInterval(false, iv.start.toDouble(), iv.end.toDouble()) }
@@ -152,12 +193,36 @@ class FxChain(context: Context) {
     private val _scratch = MutableStateFlow(ScratchState())
     val scratch: StateFlow<ScratchState> = _scratch
 
+    /** the limiter at the end of everything: 0 Smooth, 1 Classic (1.7.1's), 2 Off */
+    private val _limiterMode = MutableStateFlow(0)
+    val limiterMode: StateFlow<Int> = _limiterMode
+
+    fun setLimiterMode(mode: Int) {
+        val m = mode.coerceIn(0, 2)
+        _limiterMode.value = m
+        runCatching { NativeEngine.setLimiterMode(m) }
+        saveSoon()
+    }
+
+    /** Smooth's Time (ms): how long it takes to come back up */
+    private val _limiterTime = MutableStateFlow(LIMITER_TIME_DEFAULT)
+    val limiterTime: StateFlow<Float> = _limiterTime
+
+    fun setLimiterTime(ms: Float) {
+        val t = if (ms.isFinite()) ms.coerceIn(LIMITER_TIME_MIN, LIMITER_TIME_MAX) else LIMITER_TIME_DEFAULT
+        _limiterTime.value = t
+        runCatching { NativeEngine.setLimiterTime(t) }
+        saveSoon()
+    }
+
     fun setScratch(sc0: ScratchState) {
         // 0.1 .. 10 s in steps of 0.1 s
         val sc = sc0.copy(
             fineSeconds = (kotlin.math.round(sc0.fineSeconds.coerceIn(0.1f, 10f) * 10f) / 10f),
             inertia = sc0.inertia.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f },
             smooth = sc0.smooth.let { if (it.isFinite()) it.coerceIn(0f, 2f) else 0f },
+            stretchSpeed = sc0.stretchSpeed.let { if (it.isFinite()) it.coerceIn(0.05f, 32f) else 1f },
+            stretchEngine = sc0.stretchEngine.coerceIn(0, 1),
         )
         if (sc.on && !_scratch.value.on && _granular.value.on) setGranular(_granular.value.copy(on = false))
         // switched off: a scrub still going ends where it is heard
@@ -170,11 +235,16 @@ class FxChain(context: Context) {
     /** (the player) ends a scrub when Scratch is switched off */
     var onScratchOff: (() -> Unit)? = null
 
-    /** the Inertia holds in Coarse; Fine follows the finger as it is */
+    /** the Inertia holds in Coarse; Fine follows the finger as it is. Stretch plays on by itself (not while
+     *  the Spectrogram shows the notes ahead) */
     private fun applyScratch() {
         val sc = _scratch.value
-        runCatching { NativeEngine.setScratchInertia(if (sc.fine) 0f else sc.inertia) }
+        runCatching { NativeEngine.setScratchInertia(if (sc.fine && !sc.stretch) 0f else sc.inertia) }
         runCatching { NativeEngine.setScratchSmooth(sc.smooth) }
+        runCatching {
+            NativeEngine.setStretchChain(sc.stretchChain)
+            NativeEngine.setStretch(sc.on && sc.stretch && !_lookahead.value, sc.stretchSpeed.toDouble(), sc.stretchBack, sc.stretchEngine)
+        }
     }
 
     private val _lanes = MutableStateFlow<List<LaneTarget?>>(List(4) { null })
@@ -419,13 +489,16 @@ class FxChain(context: Context) {
             put("on", r.on); put("semis", r.semitones); put("semiMode", r.semitoneMode); put("factor", r.factor.toDouble())
         })
         root.put("tempo", _tempo.value.toDouble())
+        root.put("limiter", _limiterMode.value)
+        root.put("limiterTime", _limiterTime.value.toDouble())
         _granular.value.let { g ->
             root.put("granular", JSONObject().put("on", g.on).put("size", g.sizeMs.toDouble()).put("density", g.density.toDouble())
                 .put("spray", g.sprayMs.toDouble()).put("scan", g.scan.toDouble()).put("pitch", g.pitch.toDouble())
                 .put("pitchSpread", g.pitchSpread.toDouble()).put("stereo", g.stereo.toDouble())
                 .put("reverse", g.reverse.toDouble()).put("mix", g.mix.toDouble()))
         }
-        _scratch.value.let { root.put("scratch", JSONObject().put("on", it.on).put("fine", it.fine).put("fineSeconds", it.fineSeconds.toDouble()).put("inertia", it.inertia.toDouble()).put("inertiaRange", 2).put("smooth", it.smooth.toDouble())) }
+        _scratch.value.let { root.put("scratch", JSONObject().put("on", it.on).put("fine", it.fine).put("fineSeconds", it.fineSeconds.toDouble()).put("inertia", it.inertia.toDouble()).put("inertiaRange", 2).put("smooth", it.smooth.toDouble())
+            .put("stretch", it.stretch).put("stretchSpeed", it.stretchSpeed.toDouble()).put("stretchBack", it.stretchBack).put("stretchEngine", it.stretchEngine).put("stretchChain", it.stretchChain)) }
         _interval.value.let { root.put("interval", JSONObject().put("on", it.on).put("start", it.start.toDouble()).put("end", it.end.toDouble())) }
         root.put("lanes", JSONArray().apply {
             _lanes.value.forEach { t ->
@@ -442,6 +515,11 @@ class FxChain(context: Context) {
             val root = JSONObject(text)
             _tempo.value = root.optDouble("tempo", 120.0).toFloat()
             NativeEngine.setTempo(_tempo.value.toDouble())
+            _limiterMode.value = root.optInt("limiter", 0).coerceIn(0, 2)
+            runCatching { NativeEngine.setLimiterMode(_limiterMode.value) }
+            _limiterTime.value = root.optDouble("limiterTime", LIMITER_TIME_DEFAULT.toDouble()).toFloat()
+                .let { v -> if (v.isFinite()) v.coerceIn(LIMITER_TIME_MIN, LIMITER_TIME_MAX) else LIMITER_TIME_DEFAULT }
+            runCatching { NativeEngine.setLimiterTime(_limiterTime.value) }
             root.optJSONObject("resample")?.let {
                 _resample.value = ResampleState(
                     on = it.optBoolean("on"),
@@ -468,6 +546,11 @@ class FxChain(context: Context) {
                     it.optDouble("inertia", 0.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0f, 1f) else 0f }
                         .let { v -> if (it.optInt("inertiaRange", 1) < 2) inertiaFromOld(v) else v },
                     it.optDouble("smooth", 0.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0f, 2f) else 0f },
+                    stretch = it.optBoolean("stretch"),
+                    stretchSpeed = it.optDouble("stretchSpeed", 1.0).toFloat().let { v -> if (v.isFinite()) v.coerceIn(0.05f, 32f) else 1f },
+                    stretchBack = it.optBoolean("stretchBack"),
+                    stretchEngine = it.optInt("stretchEngine", 0).coerceIn(0, 1),
+                    stretchChain = it.optBoolean("stretchChain", true),
                 )
                 applyScratch()
             }

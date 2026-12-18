@@ -82,9 +82,9 @@ fun MiniPlayer(
     val dur = s.duration.coerceAtLeast(0.001)
     // Scratch: where the song is heard (it glides after the finger), read every frame while it moves
     var live by remember { mutableStateOf<Double?>(null) }
-    LaunchedEffect(scratch.on, s.current) {
+    LaunchedEffect(scratch.byHand, s.current) {
         live = null
-        if (!scratch.on || s.current == null) return@LaunchedEffect
+        if (!scratch.byHand || s.current == null) return@LaunchedEffect
         while (isActive) {
             withFrameNanos { }
             live = if (dragging || NativeEngine.isScratching()) NativeEngine.position() else null
@@ -181,15 +181,17 @@ fun MiniPlayer(
                                 val x0 = down.position.x
                                 val from = posNow
                                 // Fine's relative bar only while Scratch is on: with it off the bar is the whole
-                                // song again, whatever mode Scratch was left in
-                                val fine = sc.on && sc.fine
+                                // song again, whatever mode Scratch was left in. In Stretch the song plays by
+                                // itself: the bar is the plain bar (it goes where the finger lets go)
+                                val hand = sc.byHand
+                                val fine = hand && sc.fine
                                 fun target(x: Float): Double =
                                     if (fine) (from + (x - x0) / w * sc.fineSeconds.toDouble()).coerceIn(0.0, d)
                                     else at(x).toDouble() * d
                                 dragging = true
                                 var t = target(x0)
                                 dragValue = (t / d).toFloat()
-                                if (sc.on) beginNow(t)
+                                if (hand) beginNow(t)
                                 // (a resting finger still wobbles a pixel or two: while scratching that would
                                 // move a frozen sound by tens of milliseconds, so such small moves are let be)
                                 val wobble = 2.5f
@@ -200,14 +202,14 @@ fun MiniPlayer(
                                         val c = ev.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!c.pressed) break
                                         c.consume()
-                                        if (sc.on && kotlin.math.abs(c.position.x - lastX) < wobble) continue
+                                        if (hand && kotlin.math.abs(c.position.x - lastX) < wobble) continue
                                         lastX = c.position.x
                                         t = target(c.position.x)
                                         dragValue = (t / d).toFloat()
-                                        if (sc.on) moveNow(t)
+                                        if (hand) moveNow(t)
                                     }
                                 } finally {
-                                    if (sc.on) endNow(t) else seekNow(t)
+                                    if (hand) endNow(t) else seekNow(t)
                                     dragging = false
                                 }
                             }
@@ -236,7 +238,7 @@ fun MiniPlayer(
                         }
                     }
                     val cy = size.height / 2f
-                    if (dragging && scratch.on) {
+                    if (dragging && scratch.byHand) {
                         // Scratch: a ring where the finger is, the song (a dot) gliding after it
                         val ring = 10.dp.toPx()
                         val fx = (size.width * dragValue).coerceIn(ring, size.width - ring)

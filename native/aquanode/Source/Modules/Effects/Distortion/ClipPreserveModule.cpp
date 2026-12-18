@@ -20,6 +20,20 @@
 //
 // 2x Oversample runs the clip and the delta chain at twice the rate (a 31-tap
 // half-band filter up and down; 15 samples of latency at the base rate).
+//
+// (Music 1.7.2) The HP and LP were one-pole filters from exp (-2 pi f / fs), the
+// high pass taken as the sound less that low pass. Far below the rate that is
+// fine, but towards it the low pass never closes: at 8 kHz (48 kHz) the two HP
+// poles let through -16 dB at 8 kHz and only -11 dB even at 24 kHz, and from
+// about 15 kHz up next to nothing - so Preserve folded back a third of what it
+// said, or none. Now they are topology-preserving one-poles (prewarped bilinear):
+// -3 dB each at the knob's frequency, the high pass whole above it, the low pass
+// shut at the top. At Preserve 100 % the sound above HP Freq is the driven sound
+// itself, unclipped (the clip only bites below it).
+//
+// The detail folded back rides on the clip's flat top, so past Threshold: at
+// 0 dB, past full scale. The player's Smooth limiter turns the whole down for it;
+// Classic and Off clip it there. Threshold or Output a few dB down leaves it room.
 //==============================================================================
 #include "../../Core/ModuleCore.h"
 
@@ -89,12 +103,19 @@ namespace
         }
     };
 
+    // a topology-preserving one-pole (Zavalishin): G = g / (1 + g), g = tan (pi f / fs)
     struct Pole
     {
-        float z { 0.0f };
-        float hp (float x, float a) { z = a * z + (1.0f - a) * x; return x - z; }
-        float lp (float x, float a) { z = a * z + (1.0f - a) * x; return z; }
+        float s { 0.0f };
+        float lp (float x, float G) { const float v = (x - s) * G, y = v + s; s = y + v; return y; }
+        float hp (float x, float G) { return x - lp (x, G); }
     };
+
+    inline float poleCoef (double hz, double fs)
+    {
+        const double g = std::tan (juce::MathConstants<double>::pi * juce::jlimit (1.0, 0.45 * fs, hz) / fs);
+        return (float) (g / (1.0 + g));
+    }
 }
 
 class ClipPreserveModule final : public SynthModule
@@ -163,8 +184,8 @@ public:
         if (hpHz != lastHp || lpHz != lastLp || fs != lastFs)
         {
             lastHp = hpHz; lastLp = lpHz; lastFs = fs;
-            aHP = std::exp (-juce::MathConstants<float>::twoPi * hpHz / (float) fs);
-            aLP = std::exp (-juce::MathConstants<float>::twoPi * lpHz / (float) fs);
+            aHP = poleCoef (hpHz, fs);
+            aLP = poleCoef (lpHz, fs);
         }
 
         // the side signal's peak raises the fold-back (0 while nothing is patched)

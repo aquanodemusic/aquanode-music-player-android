@@ -11,6 +11,7 @@
 #include <JuceHeader.h>
 #include "Modules/Core/ModuleCore.h"
 #include "Modules/Shared/SafetyLimiter.h"
+#include "SmoothLimiter.h"
 #include "Granular.h"
 #include "Scrub.h"
 #include "Ahead.h"
@@ -22,6 +23,8 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+namespace RubberBand { class RubberBandStretcher; }
 
 namespace aqm
 {
@@ -300,6 +303,28 @@ public:
     void setScratchInertia (float amount) { scratchInertia.store (juce::jlimit (0.0f, 1.0f, amount)); }
     // Smooth 0..2 s: the scrub (and its freeze) hears a slice of the song that long, blended (Scrub.h)
     void setScratchSmooth (float seconds) { scratchSmooth.store (juce::jlimit (0.0f, 2.0f, seconds)); }
+    // Scratch's Stretch mode: the song plays on by itself at speedX (0.05 .. 32) times its speed, forwards
+    // or backwards, at its own pitch. The Resample comes first: what is stretched is the resampled song
+    // (its pitch, and its tempo times speedX). The playhead goes on by itself; a jump (seek) goes there.
+    // engine 0: the phase vocoder of Scratch (Scrub.h, with its Stretch care), 1: Rubber Band's R3
+    // stretcher (backwards it is fed the song reversed). Off: the song plays on plainly from where it is.
+    void setStretch (bool on, double speedX, bool backwards, int engine);
+    // (Rubber Band) slower than 0.6x, a chain of two to four passes of about 0.71x each (rbPassesFor)
+    void setStretchChain (bool on) { stretchChain.store (on); }
+    static constexpr int kStretchChunkForChain = 4096;   // (= kStretchChunk: the most fed or taken at once)
+    // how many passes a stretch to sx takes (Chain on): one from 0.6x up; slower, each pass between 0.6x and
+    // 0.9x and as near 0.71x as that allows, four at most (slower than 0.13x, four a little slower than 0.6x).
+    // `now`: the passes running, kept while they still fit (no landing again for a knob moving a hair)
+    static int rbPassesFor (double sx, int now);
+    // the output's limiter (and the recorder's): 0 Smooth (SmoothLimiter.h), 1 Classic (1.7.1's), 2 Off;
+    // and Smooth's Time (ms): how long it takes to come back up
+    void setLimiterMode (int mode) { gLimiterMode.store (juce::jlimit (0, 2, mode)); }
+    void setLimiterTime (float ms)
+    {
+        gLimiterTimeMs.store (std::isfinite (ms) ? juce::jlimit (SmoothLimiter::kMinTimeMs, SmoothLimiter::kMaxTimeMs, ms)
+                                                 : SmoothLimiter::kDefaultTimeMs);
+    }
+    bool isStretchOn() const { return stretchOn.load(); }
 
     // --- the chain ----------------------------------------------------------------
     bool setSlot (int slot, const juce::String& typeId);       // empty: unload
@@ -318,6 +343,8 @@ public:
     // a periodogram (what 1) or `columns` spectrogram columns (what 2), each maxN points from loHz to
     // hiHz, a 2^order FFT; flags: 1 reassigned, 2 smooth. Returns the number of values written.
     int viewerSpectrum (int slot, int what, float* out, int maxN, double loHz, double hiHz, int order, int flags, int columns);
+    // the XY Filter's picture now (XYViewer.h: mode, bins, trace points, the points, the trace)
+    int xyData (int slot, float* out, int maxN);
 
     // Automation Lanes (slot 1): lane k drives the knob paramIndex of slot (-1: none), depth 0..1
     void setLaneTarget (int lane, int slot, int paramIndex, float depth);
@@ -409,6 +436,90 @@ private:
     void fillScratchBlocks();
     void renderScratch (float* outL, float* outR, int n);
 
+    // Stretch (Scratch's third mode)
+    std::atomic<bool> stretchOn { false }, stretchBack { false }, stretchLand { false };
+    std::atomic<double> stretchSpeed { 1.0 };
+    std::atomic<int> stretchEngine { 0 };
+    std::atomic<bool> stretchChain { true };         // (Rubber Band) slow stretches as a chain of passes
+    std::atomic<int64_t> stretchSeekTo { -1 };       // a jump to land at (file frames)
+    std::atomic<double> stretchRead { 0.0 };         // where the audio thread reads (for the decoder)
+    static constexpr int kStretchChunk = 4096;       // (Rubber Band) the most fed or taken at once
+    LiveScrub stretchVoc;                            // (audio thread, prepared under fifoMutex) 8 frames overlapping
+    std::unique_ptr<RubberBand::RubberBandStretcher> rubber;   // (audio thread, made under fifoMutex)
+    // (Rubber Band, chained) slower than 0.6x, two to four passes, each fed the sound of the one before, on a
+    // thread of their own (four are more than an audio callback can take; one pass stays as it was, above,
+    // on the audio thread). The passes are made when first wanted, on that thread. What they made waits in
+    // rbRing, in blocks that each say where the song is heard at their end; the audio thread takes it from
+    // there. A landing goes to the thread as a request (rbReq odd while it is written, even when done);
+    // blocks made for an older one are dropped
+    static constexpr int kRbPasses = 4;
+    struct RbBlock
+    {
+        static constexpr int kLen = 128;
+        float l[kLen] {}, r[kLen] {};
+        int len { 0 };
+        uint32_t gen { 0 };
+        double heard { 0.0 };
+        bool looped { false }, ended { false };
+    };
+    static constexpr uint32_t kRbRing = 64, kRbAhead = 32;    // (32 blocks ahead: 85 ms at 48 kHz)
+    std::vector<RbBlock> rbRing = std::vector<RbBlock> (kRbRing);
+    std::atomic<uint32_t> rbWrite { 0 }, rbRead { 0 }, rbReq { 0 };
+    std::atomic<double> rbReqAt { 0.0 };
+    std::atomic<int> rbReqDir { 1 }, rbReqPasses { 2 };
+    std::atomic<bool> rbReqOn { false }, rbRun { false };
+    std::thread rbThread;
+    // (audio thread) the landing it waits for, its passes (1: the one above), how far into the oldest block,
+    // no block yet, the chain's thread asked to work
+    uint32_t rbPosted { 0 };
+    int rbPassesPosted { 1 }, rbBlockPos { 0 };
+    bool rbWaiting { false }, rbChainOn { false };
+    // (the chain's thread)
+    std::array<std::unique_ptr<RubberBand::RubberBandStretcher>, kRbPasses> rbChain;
+    double rbChainRate { 48000.0 };   // (the rate they are made for: set while the thread is stopped)
+    uint32_t rbGenNow { 0 };
+    bool rbActive { false }, rbcInputEnded { false };
+    int rbcPasses { 2 }, rbcDir { 1 };
+    double rbcIn { 0.0 }, rbcHeard { 0.0 }, rbcPitch { 0.0 };
+    int64_t rbcPadLeft { 0 };
+    std::array<int64_t, kRbPasses> rbcDiscard {};
+    std::array<double, kRbPasses> rbcRatio {};
+    std::array<std::vector<float>, kRbPasses> rbcFeedL, rbcFeedR;
+    std::vector<float> rbcTmpL, rbcTmpR;
+    void rbPost (bool on, double at, int dir, int passes);
+    void rbRest() { if (rbChainOn) { rbPost (false, 0.0, 1, 2); rbChainOn = false; } }
+    void rbThreadLoop();
+    void rbLand (double at, int dir, int passes);
+    bool rbMakeBlock (RbBlock& b);
+    void rbStart();
+    void rbStop();
+    // (audio thread)
+    bool stretchPending { true }, wasStretching { false };
+    int stretchRunning { -1 }, stretchDirNow { 1 };
+    double stretchLandAt { 0.0 }, tHead { 0.0 }, tHeard { 0.0 }, rbIn { 0.0 }, rbRatio { 0.0 }, rbPitch { 0.0 };
+    double stretchLead { 0.0 };   // (vocoder) how far an attack let through at its own speed put the song ahead
+    int64_t rbDiscard { 0 }, rbPadLeft { 0 };
+    bool rbInputEnded { false }, stretchAtEnd { false };
+    std::array<double, 16> headHist {};
+    int headHistPos { 0 };
+    std::vector<float> rbInL, rbInR, rbOutL, rbOutR;
+    // the path the song takes from pos, delta frames on (sign: the direction), with the Loop Interval,
+    // Repeat and the song's ends as when it plays: looped (Repeat began it again), ended (it ran out)
+    struct StretchPath
+    {
+        double len { 0.0 }, ls { 0.0 }, le { 0.0 };
+        bool interval { false }, repeat { false };
+        bool inside (double p) const { return interval && p >= ls && p < le; }
+    };
+    StretchPath stretchPath() const;
+    bool rbFill (int k, int need, const StretchPath& sp);   // (the chain's thread)
+    static double stepPath (const StretchPath& sp, double pos, double delta, bool& looped, bool& ended);
+    bool stretchCacheReady (double pos) const;
+    void fillStretchBlocks (int& loaded);
+    void prepareStretch (double sr);
+    void landStretch (double at, int engine, int dir, double pitch, double sx);
+    void renderStretch (float* outL, float* outR, int n);
+
     // audio side (under fifoMutex)
     SincResampler resampler;
     GranularSettings granSet;
@@ -444,7 +555,9 @@ private:
     juce::String currentPath;   // (the song last loaded; message thread)
     void stepGlides (Unit& u);
     float laneSmooth[4] {};                  // (audio thread) the lanes, rounded off a little more
-    aquanode::SafetyLimiter limiter;         // the output never passes 0.95; below it, nothing at all
+    SmoothLimiter limiter;                   // the output never passes 0.95, never clipped; below it, nothing at all (SmoothLimiter.h)
+    aquanode::SafetyLimiter classicLimiter;  // (Limiter: Classic) 1.7.1's: at once, sample by sample
+    int limiterNow { -1 };                   // (audio thread) the mode last used
 };
 
 } // namespace aqm
